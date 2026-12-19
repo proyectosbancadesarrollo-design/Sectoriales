@@ -1,0 +1,140 @@
+ESTIMACION DEL PERSONAL OCUPADO CONFIDENCIAL EN LOS CENSOS ECONOMICOS 2024
+Metodo: ancestro mas cercano con cuadre nacional
+
+1. EL PROBLEMA
+
+En los Censos Economicos 2024, INEGI publica para cada estado y cada clase SCIAN cuantas unidades economicas (UE) hay, pero en algunos casos no publica el personal ocupado (PO) por confidencialidad. Esto pasa en 7,272 de las 22,660 combinaciones estado por clase. Son sobre todo celdas chicas (la mitad tiene 2 UE o menos), y en conjunto representan alrededor del 6.4% del personal ocupado nacional.
+
+2. PASO 1: EL ANCESTRO MAS CERCANO
+
+Para cada celda sin dato se busca, dentro del mismo estado, el nivel superior mas cercano que si tenga PO publicado, subiendo en este orden: subrama, rama, subsector, sector y, si ninguno tiene dato, el total del estado.
+
+De ese nivel se calcula el personal ocupado medio: PO dividido entre UE. La estimacion inicial de la celda es:
+
+   PO estimado = UE de la celda x PO medio del ancestro
+
+Este es el metodo que usa hoy el script scripts/censos_ue.py.
+
+3. PASO 2: EL CUADRE NACIONAL
+
+En casi todas las clases INEGI si publica el total nacional, aunque oculte algunos estados. Entonces se sabe cuanto falta:
+
+   Faltante = PO nacional publicado - suma de los estados publicados
+
+Ese faltante se reparte entre los estados ocultos en proporcion a su estimacion inicial:
+
+   Factor de cuadre = Faltante / suma de las estimaciones iniciales
+   PO final de cada estado = estimacion inicial x factor de cuadre
+
+Asi, los estados ocultos suman exactamente lo que falta y el total nacional cuadra con lo publicado. El ancestro solo decide como se reparte el faltante entre los estados, no cuanto es. Se puede aplicar a 7,151 de las 7,272 celdas ocultas; en las demas no hay total nacional publicado y se queda la estimacion del ancestro.
+
+4. EJEMPLO REAL: CLASE 532281, ALQUILER DE PRENDAS DE VESTIR
+
+Nacional publicado: 3,371 UE y 6,458 personas.
+Estados publicados: 28, con 2,977 UE y 5,727 personas (1.92 personas por UE).
+Estados ocultos: Hidalgo, Jalisco, Quintana Roo y Tabasco.
+
+Faltante: 6,458 - 5,727 = 731 personas.
+
+Estimacion inicial con el ancestro:
+
+   Hidalgo: 84 UE. Ancestro subrama 53228: 1,117 personas / 496 UE = 2.25. Estimacion 84 x 2.25 = 189.2
+   Jalisco: 296 UE. Subrama, rama y subsector tambien ocultos, se sube al sector 53: 24,437 / 5,809 = 4.21. Estimacion 296 x 4.21 = 1,245.2
+   Quintana Roo: 2 UE. Subrama oculta, se usa la rama 5322: 649 / 176 = 3.69. Estimacion 2 x 3.69 = 7.4
+   Tabasco: 12 UE. Ancestro subrama 53228: 649 / 253 = 2.57. Estimacion 12 x 2.57 = 30.8
+   Suma de estimaciones: 1,472.5
+
+Sin cuadre, los cuatro estados sumarian 1,472 personas cuando en realidad son 731, el doble. Jalisco infla el resultado porque su ancestro es el sector 53, que incluye las inmobiliarias.
+
+Factor de cuadre: 731 / 1,472.5 = 0.496
+
+   Hidalgo: 189.2 x 0.496 = 93.9
+   Jalisco: 1,245.2 x 0.496 = 618.1
+   Quintana Roo: 7.4 x 0.496 = 3.7
+   Tabasco: 30.8 x 0.496 = 15.3
+   Suma: 731.0
+
+Con el cuadre, el nacional vuelve a dar 6,458 y el promedio de los estados ocultos queda en 1.86 personas por UE, parecido al 1.92 de los publicados.
+
+5. VALIDACION CON DATOS CONOCIDOS
+
+Para medir que tan bien funciona se ocultaron estados que si tienen dato publicado, se estimaron con el metodo y se compararon contra el dato real.
+
+Ejemplo: clase 465312, comercio al por menor de libros. INEGI publica los 32 estados. Se ocultaron Campeche, Colima y Nayarit.
+
+   Nacional 12,507 personas; los otros 29 estados suman 12,374; faltante 133.
+   Ancestro: subrama 46531 de cada estado. Factor de cuadre: 133 / 92.5 = 1.44.
+
+   Estado      UE   Real   Ancestro solo   Error   Ancestro + cuadre   Error
+   Campeche    14    37        30.3         -18%          43.6          +18%
+   Colima      16    61        34.7         -43%          49.9          -18%
+   Nayarit     16    35        27.5         -21%          39.6          +13%
+   Suma        46   133        92.5         -30%         133.0            0%
+
+Prueba con miles de casos: en todas las clases con nacional publicado se ocultaron al azar de 1 a 3 estados chicos (hasta 39 UE, con mas probabilidad los mas chicos, como hace INEGI), ademas de los que INEGI ya oculta. Se repitio 20 veces, para 26,470 estimaciones.
+
+                         Error tipico   Dentro de   Dentro de   Dentro de   Suma vs
+                         por estado     +-10%       +-25%       +-50%       real
+   Ancestro solo             51%          11%         27%         49%        -6%
+   Ancestro + cuadre         35%          20%         39%         62%       +0.5%
+
+El resultado depende de cuantos estados esten ocultos en la clase:
+   Con 1 a 3 ocultos en total, el error tipico baja de 37% a 9.5% y el 76% de los estados queda dentro de +-25%. Con un solo oculto el resultado es exacto.
+   Con mas de 3 ocultos, el error tipico baja de 55% a 41%.
+   En celdas de 1 a 3 UE sigue alto (de 74% a 58%), porque una persona de mas o de menos ya es un error grande.
+
+Tambien se probo un modelo KNN que estima el PO medio a partir de celdas parecidas. Mejora poco al ancestro solo y, una vez aplicado el cuadre, no supera al ancestro con cuadre, por lo que no se recomienda.
+
+6. EFECTO EN EL TOTAL NACIONAL
+
+Antes de los numeros, una aclaracion: el total nacional de cada clase lo publica INEGI, y ese dato no tiene error. El error aparece cuando se suman los estados, porque algunos de ellos estan estimados. Esta seccion mide cuanto se aleja esa suma del dato publicado.
+
+6.1 Como se midio
+
+Hay 699 clases donde INEGI publica el total nacional pero oculta uno o mas estados. En esas clases se puede saber exactamente cuanto suman los estados ocultos:
+
+   PO real de los ocultos = PO nacional publicado - suma de los estados publicados
+
+Luego se compara ese numero con lo que estimo el metodo del ancestro para los mismos estados.
+
+6.2 Resultados con el metodo actual (ancestro sin cuadre)
+
+   PO nacional de esas 699 clases:            13,318,965 personas
+   PO real de los estados ocultos:             1,937,293 personas
+   PO estimado con el ancestro:                1,697,121 personas
+   Diferencia:                                  -240,172 personas
+
+   Error sobre lo imputado: -12.4%. El metodo se queda corto en una de cada ocho personas.
+   Error sobre el total de esas clases: -1.8% (240,172 / 13,318,965).
+
+El -12.4% es un sesgo neto: unas estimaciones se pasan y otras se quedan cortas, y al sumar se compensan en parte. Si se suman los errores sin importar el signo, equivalen al 48.6% de lo imputado. Es decir, el error de cada estimacion por separado es grande, pero el error del total es mucho menor.
+
+Por que se queda corto: las celdas ocultas suelen ser negocios chicos dentro de su clase, pero no siempre tienen menos personal por UE que el promedio del ancestro, y cuando el ancestro es un nivel alto (rama, subsector o sector) mezcla actividades con PO medio muy distinto.
+
+6.3 Error por clase
+
+Visto clase por clase, el error en el total nacional (suma de estados contra el publicado) es:
+
+   Mediana:      5.1%
+   Promedio:    29.8%
+   Percentil 90: 70.9%   (el 10% de las clases tiene un error mayor a este)
+
+El promedio es mucho mayor que la mediana porque hay pocas clases con errores muy grandes. Son clases chicas donde casi todo el PO esta oculto y el ancestro tiene un PO medio muy distinto. El peor caso es la clase 334511: el nacional publicado es de 87 personas y el ancestro estima 1,783, unas 20 veces mas.
+
+6.4 Llevado al total nacional de todas las clases
+
+En toda la base, las celdas imputadas suman 1,757,443 personas de 27,597,108, el 6.4%. Si en todas ellas el metodo se queda 12.4% corto, como en las 699 clases medidas, lo real seria cerca de 2,006,000 personas y faltarian unas 249,000. Eso equivale a un error de alrededor de -0.9% en el total nacional que resulta de sumar los estados (en numeros redondos, entre -0.8% y -0.9%).
+
+Este calculo supone que el sesgo es el mismo en las clases que no se pudieron medir. Es una extrapolacion razonable porque las 699 clases medidas concentran casi todo lo imputado, pero no es una medicion directa.
+
+6.5 Con el cuadre nacional
+
+Con el cuadre, en cada clase con total nacional publicado los estados ocultos suman exactamente lo que falta, asi que el error en esos totales es cero. Esto cubre 7,151 de las 7,272 celdas ocultas.
+
+Quedan 121 celdas en clases sin total nacional publicado, donde se usa la estimacion del ancestro sin cuadre. Suman unas 60,000 personas, el 0.2% del PO nacional. Aun si en ellas el error fuera de 50%, el efecto en el total nacional seria de alrededor de 0.1%.
+
+Lo que el cuadre no corrige es el reparto entre estados: el total de la clase queda exacto, pero el PO de cada estado oculto sigue teniendo el error descrito en la seccion 5.
+
+7. CONCLUSION
+
+Para totales nacionales y por sector, el metodo con cuadre da resultados exactos. Para un estado en particular es una aproximacion razonable cuando hay pocos estados ocultos en la clase, y solo una referencia cuando hay muchos o la celda es muy chica. En todos los casos es una estimacion propia, no un dato oficial de INEGI.
