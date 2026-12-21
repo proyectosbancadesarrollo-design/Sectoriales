@@ -838,17 +838,13 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
     else:
         k[2].metric(f"Variación % {'trimestral' if F.freq == 'Q' else 'mensual'}", pct(v_per),
                     help=f"vs. {F.periodo} previo")
-    nom_total = F.nombre_de(F.raiz)
-    if F.aditivo:
+    if F.aditivo:  # en las fuentes que publican índices no se muestran participaciones
+        nom_total = F.nombre_de(F.raiz)
         v_padre = wide[padre].get(fref, np.nan) if padre else np.nan
         k[3].metric("Participación en el padre", "—" if not padre else pct(cociente(v_ref, v_padre) * 100),
                     help=None if not padre else f"Padre: {F.nombre_de(padre)}")
         k[4].metric("Participación en el total", pct(cociente(v_ref, wide[F.raiz].get(fref, np.nan)) * 100),
                     help=f"Total: {nom_total}")
-    else:  # la fuente publica índices: un cociente de índices no es una participación
-        aviso = "No aplica: esta fuente publica índices (base = 100), no valores absolutos."
-        k[3].metric("Participación en el padre", "N/A", help=aviso)
-        k[4].metric("Participación en el total", "N/A", help=aviso)
 
     tarjeta_tmac(F, wide[clave], fref, ref_lbl, f"{key}_{clave}")
     if F.freq == "A":
