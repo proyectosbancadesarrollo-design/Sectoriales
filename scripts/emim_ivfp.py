@@ -1,6 +1,8 @@
 import os
 import re
 import glob
+import shutil
+import tempfile
 import time
 import pandas as pd
 from selenium import webdriver
@@ -9,10 +11,14 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
 def descargar_emim():
+    """Descarga el tabulado y devuelve la ruta del archivo recién descargado (data/raw/<nombre>.xlsx).
+    Lanza TimeoutError si no termina, para no procesar por error un archivo de una descarga anterior."""
     print("⏳ Iniciando descarga automatizada desde INEGI...")
     # Configuramos la ruta absoluta para que Chrome reconozca bien el directorio destino
-    ruta_descarga = os.path.abspath(os.path.join(os.getcwd(), "data", "raw"))
-    os.makedirs(ruta_descarga, exist_ok=True)
+    ruta_raw = os.path.abspath(os.path.join(os.getcwd(), "data", "raw"))
+    os.makedirs(ruta_raw, exist_ok=True)
+    # Se descarga en una carpeta temporal vacía: así, cualquier Excel que aparezca ahí es el nuevo
+    ruta_descarga = tempfile.mkdtemp(prefix="emim_ivfp_")
 
     opciones = webdriver.ChromeOptions()
     prefs = {
@@ -25,9 +31,9 @@ def descargar_emim():
     opciones.add_argument("--headless")
     opciones.add_argument("--window-size=1920,1080")
 
-    driver = webdriver.Chrome(options=opciones)
-    
+    driver = None
     try:
+        driver = webdriver.Chrome(options=opciones)
         driver.get("https://www.inegi.org.mx/app/tabulados/interactivos/?pxq=EMIM_EMIM_NACIONAL_50_ae478f3a-dfc9-4bbd-9a12-54cd2d732c99")
         
         # Esperar a que el botón principal de descarga sea clickeable
@@ -44,38 +50,29 @@ def descargar_emim():
         
         print("📥 Descarga iniciada, esperando a que el archivo finalice...")
         
-        # Ciclo para confirmar que el archivo termine de descargarse (verificando .crdownload)
-        tiempo_espera = 0
-        while tiempo_espera < 60:
-            archivos_descargando = glob.glob(os.path.join(ruta_descarga, "*.crdownload"))
-            archivos_raw = glob.glob(os.path.join(ruta_descarga, "*.xlsx"))
-            
-            # Si ya existe un Excel y no hay un temporal de Chrome en proceso, finaliza la espera
-            if archivos_raw and not archivos_descargando:
+        # Esperar a que exista el Excel y no quede ningún temporal de Chrome (.crdownload)
+        limite = time.time() + 120
+        while True:
+            descargados = glob.glob(os.path.join(ruta_descarga, "*.xlsx"))
+            if descargados and not glob.glob(os.path.join(ruta_descarga, "*.crdownload")):
                 break
-                
-            time.sleep(2)
-            tiempo_espera += 2
-            
-        print("✅ Descarga finalizada con éxito.")
-    finally:
-        driver.quit()
+            if time.time() > limite:
+                raise TimeoutError("La descarga del INEGI no terminó en 120 segundos; no se modificó ningún dato.")
+            time.sleep(1)
 
-def procesar_emim_ivfp():
-    print("⏳ Buscando archivo descargado de EMIM en 'data/raw'...")
-    
-    # Crear directorios en caso de que no existan
-    os.makedirs(os.path.join("data", "raw"), exist_ok=True)
+        destino = os.path.join(ruta_raw, os.path.basename(descargados[0]))
+        shutil.copyfile(descargados[0], destino)  # sustituye la descarga anterior
+        print(f"✅ Descarga finalizada con éxito: {destino}")
+        return destino
+    finally:
+        if driver is not None:
+            driver.quit()
+        shutil.rmtree(ruta_descarga, ignore_errors=True)
+
+def procesar_emim_ivfp(ruta_raw):
+    """Convierte el tabulado `ruta_raw` en data/intermediate/emim_ivfp.csv."""
     os.makedirs(os.path.join("data", "intermediate"), exist_ok=True)
-    
-    # Buscar dinámicamente cualquier archivo de Excel en la ruta cruda
-    archivos = glob.glob(os.path.join("data", "raw", "*.xlsx"))
-    if not archivos:
-        print("❌ No se encontraron archivos .xlsx en 'data/raw'. Por favor, descarga el archivo de INEGI primero.")
-        return
-    
-    # Tomar el archivo más reciente (útil si hay múltiples descargas previas)
-    ruta_raw = max(archivos, key=os.path.getctime)
+
     print(f"📄 Procesando archivo: {ruta_raw}")
     
     # Leer el Excel completo sin cabeceras para ubicar dinámicamente dónde empieza la tabla
@@ -183,5 +180,4 @@ def procesar_emim_ivfp():
     print(f"✅ ¡Procesamiento completado exitosamente! Se exportaron {len(df_final)} registros a: {ruta_salida}")
 
 if __name__ == "__main__":
-    descargar_emim()
-    procesar_emim_ivfp()
+    procesar_emim_ivfp(descargar_emim())
