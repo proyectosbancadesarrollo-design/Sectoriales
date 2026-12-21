@@ -664,23 +664,26 @@ def titulo_pildora(texto: str, tamano: str = "1.4rem", padding: str = "6px 20px"
     )
 
 def tarjeta_tmac(F: "Fuente", serie: pd.Series, fref: pd.Timestamp, ref_lbl: str, key: str) -> None:
-    """TMAC = (valor final / valor inicial)^(1/n) − 1. Valor final: periodo de referencia; inicial: el mismo
-    trimestre o mes n años antes (4·n o 12·n periodos)."""
+    """TMAC = promedio simple de las n tasas de crecimiento anual del mismo trimestre o mes (o año) que el
+    periodo de referencia: (1/n) · Σ (V_t / V_{t−1 año} − 1). Requiere dato válido en los n + 1 periodos."""
     s = serie.dropna()
     anios_disp = max(1, (fref.year - s.index.min().year) - (fref.month < s.index.min().month))
     t_in, t_met, _ = st.columns([1, 1, 3])
     n = int(t_in.number_input("Años para la TMAC", min_value=1, max_value=anios_disp,
                               value=min(5, anios_disp), step=1, key=f"tmac_{key}"))
-    f_ini = fref - pd.DateOffset(years=n)
-    v_fin, v_ini = serie.get(fref, np.nan), serie.get(f_ini, np.nan)
+    fechas = [fref - pd.DateOffset(years=a) for a in range(n, -1, -1)]
+    valores = serie.reindex(fechas)
     etq = "TMAC (Tasa media anual de crecimiento)"
-    if pd.notna(v_fin) and pd.notna(v_ini) and v_fin > 0 and v_ini > 0:
-        t_met.metric(etq, pct(((v_fin / v_ini) ** (1 / n) - 1) * 100, 2),
-                     help=f"Crecimiento anual compuesto en {n} año(s)")
-        t_met.caption(f"{F.etiqueta_periodo(f_ini)} → {ref_lbl}")
+    faltan = [F.etiqueta_periodo(f) for f, v in zip(fechas, valores) if not v > 0]
+    if not faltan:
+        tasas = (valores / valores.shift(1) - 1).iloc[1:] * 100
+        t_met.metric(etq, pct(tasas.mean(), 2),
+                     help="Promedio simple de las tasas de crecimiento anual: "
+                          + "; ".join(f"{F.etiqueta_periodo(f)}: {pct(v, 2)}" for f, v in tasas.items()))
+        t_met.caption(f"Promedio de {n} tasa(s) anual(es), {F.etiqueta_periodo(fechas[0])} → {ref_lbl}")
     else:
         t_met.metric(etq, "N/D")
-        t_met.caption(f"Sin dato válido (>0) en {F.etiqueta_periodo(f_ini)} o {ref_lbl}.")
+        t_met.caption(f"Sin dato válido (>0) en {', '.join(faltan)}.")
 
 
 def estilo_ejes(fig: go.Figure) -> go.Figure:
