@@ -1,6 +1,6 @@
 # Sectoriales v1
 
-Tablero sectorial en Streamlit (copia congelada de `v_prueba.py` al 18-dic-2026).
+Tablero sectorial en Streamlit (copia congelada de `v_prueba.py` al 21-dic-2026).
 
 - App: `sectoriales_v1.py`
 - Datos que usa la app: `data/intermediate/` y `data/geo/`

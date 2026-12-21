@@ -27,6 +27,9 @@ Archivos (en `data/intermediate/`) y en qué sección se usan:
                           (lo genera `python scripts/censos_ue.py` desde raw/censos/CensosEconomicos.xlsx)
     ied.csv               Inversión Extranjera Directa por sector, subsector y rama (SE · RNIE, trimestral)
                           (lo genera `python scripts/ied.py` desde raw/2026_3T_Flujos_EF_OR_11A.xlsx)
+    censos_ingresos.csv   Censos Económicos 2024 · Ingresos nacionales por código (pestaña «Presentación»)
+                          (lo genera `python scripts/censos_ingresos.py` desde raw/censos/tr_ce_*_2024.csv)
+    emec_ingresos.csv     EMEC · todos los índices por rama; de aquí salen los gastos (pestaña «Presentación»)
 
 Clasificador (misma lógica que dash.py):
     * La jerarquía sale del propio pcódigo SCIAN: el padre de 311110 es 31111, luego 3111, 311
@@ -58,6 +61,7 @@ from scripts.ied import TOTAL as TOTAL_IED
 from scripts.ied import acumulados as acumulados_ied
 from scripts.ied import monto_periodo as monto_periodo_ied
 from scripts.ied import periodo_valido as periodo_valido_ied
+from scripts.lamina import html_presentacion, proyectar_estados, svg_mapa
 
 st.set_page_config(page_title="Ficha sectorial SCIAN", page_icon="📊", layout="wide",
                    initial_sidebar_state="expanded")
@@ -87,6 +91,8 @@ RUTA_DENUE = CARPETA / "denue.csv"
 RUTA_DENUE_RAZONES = CARPETA / "denue_razones.csv"  # lo genera `python scripts/denue_razones.py`
 RUTA_CENSOS_PO = CARPETA / "censos_ue_po.csv"
 RUTA_IED = CARPETA / "ied.csv"  # lo genera `python scripts/ied.py`
+RUTA_EMEC_GASTOS = CARPETA / "emec_ingresos.csv"  # columna K000A = gastos por consumo de bienes y servicios
+RUTA_CENSOS_INGRESOS = CARPETA / "censos_ingresos.csv"  # lo genera `python scripts/censos_ingresos.py`
 
 # Cada fuente declara su frecuencia, si es aditiva (se puede sumar) y su nodo raíz.
 #   restringir: el árbol se limita a los sectores SCIAN que aparecen en el archivo.
@@ -1715,6 +1721,344 @@ def seccion_ied(codigo: str, key: str) -> None:
 
 
 # --------------------------------------------------------------------------------------
+# Pestaña «Presentación»: lámina de la actividad elegida (el dibujo está en scripts/lamina.py)
+# --------------------------------------------------------------------------------------
+ANIOS_TMAC_LAMINA = 3
+TAMANOS_GRANDES = ["101 a 250 personas", "251 y más personas"]  # «grande» en la lámina = más de 100 personas
+TAMANOS_LAMINA = {"Micro": TAMANOS[:2], "PyME": TAMANOS[2:5], "Grande": TAMANOS_GRANDES}
+
+# (fuente, nombre en la lámina, cómo se anualiza, unidad)
+ENCUESTAS_LAMINA = [
+    ("EMIM · Valor de producción", "Valor de producción", "sum", "miles"),
+    ("EMIM · Personal ocupado", "Personal ocupado total", "mean", "personas"),
+    ("EMEC · Ingresos por suministro de bienes y servicios", "Ingresos por suministro de bienes y servicios", "mean", "indice"),
+    ("EMEC · Personal ocupado", "Personal ocupado total", "mean", "indice"),
+    ("EMS · Ingresos por suministro de bienes y servicios", "Ingresos por suministro de bienes y servicios", "mean", "indice"),
+    ("EMS · Personal ocupado", "Personal ocupado total", "mean", "indice"),
+    ("ENEC · Valor de la producción de obras", "Valor de la producción de obras", "sum", "miles"),
+]
+
+
+@st.cache_data(show_spinner=False)
+def cargar_censos_ingresos(ruta: str, mtime: float) -> pd.DataFrame:  # noqa: ARG001
+    return pd.read_csv(ruta, dtype={"CODIGO": str}).set_index("CODIGO")
+
+
+@st.cache_data(show_spinner=False)
+def estados_lamina() -> dict | None:
+    gj = cargar_geojson()
+    return proyectar_estados(gj) if gj is not None else None
+
+
+def anualizar(F: "Fuente", clave: str, como: str) -> pd.Series:
+    """Serie anual (índice = año) solo con años completos: suma o promedio de sus meses o trimestres."""
+    s = F.wide[clave].dropna()
+    g = s.groupby(s.index.year)
+    completos = g.count() == {"A": 1, "Q": 4}.get(F.freq, 12)
+    return g.agg(como)[completos]
+
+
+def texto_tmac(s: pd.Series, n: int = ANIOS_TMAC_LAMINA) -> str:
+    """TMAC con la definición del tablero: promedio simple de las n tasas anuales (ver tarjeta_tmac)."""
+    fin = int(s.index.max())
+    v = s.reindex(range(fin - n, fin + 1))
+    valor = f"{(v / v.shift(1) - 1).iloc[1:].mean() * 100:.1f}%" if (v > 0).all() else "n.d."
+    return f"TMAC<sup>2</sup> {fin - n}-{fin}: {valor}{'' if valor.endswith('.') else '.'}"
+
+
+def texto_monto(mdp: float) -> str:
+    """Millones de pesos → «2.36 bdp», «493.2 mil mdp» o «850 mdp»."""
+    if abs(mdp) >= 1e6:
+        return f"{mdp / 1e6:,.2f} bdp"
+    return f"{mdp / 1e3:,.1f} mil mdp" if abs(mdp) >= 1e3 else f"{mdp:,.0f} mdp"
+
+
+def texto_personas(v: float) -> str:
+    return f"{v / 1e6:,.2f} millones" if v >= 1e6 else f"{v / 1e3:,.1f} mil"
+
+
+def participacion_censos(codigo: str, sector: str, que: str) -> float:
+    """% de `codigo` en su sector según los Censos 2024 (que = "ingresos" | "po"). NaN si algo no se publica."""
+    if que == "ingresos":
+        r = ubicar(RUTA_CENSOS_INGRESOS)
+        if r is None:
+            return np.nan
+        c = cargar_censos_ingresos(str(r), r.stat().st_mtime)
+        if not {codigo, sector} <= set(c.index) or c.loc[[codigo, sector], "ENT_OCULTAS"].sum() > 0:
+            return np.nan
+        return cociente(c.at[codigo, "INGRESOS"], c.at[sector, "INGRESOS"]) * 100
+    r = ubicar(RUTA_CENSOS_PO)
+    if r is None:
+        return np.nan
+    po = cargar_censos_po(str(r), r.stat().st_mtime)
+    nac = po[po["E03"] == "00"].set_index("CODIGO")["PO_INEGI"]
+    return cociente(nac.get(codigo, np.nan), nac.get(sector, np.nan)) * 100
+
+
+def bloque_lamina(codigo: str, sector: str) -> tuple[dict, set[str]]:
+    """Indicadores que cada fuente publica para `codigo` (sin aproximar con niveles superiores) y las notas usadas."""
+    indicadores, notas = [], set()
+
+    def agregar(nombre: str, titulo: str, como: str, unidad: str, sup: str) -> bool:
+        F = obtener(nombre)
+        if F.resolver(codigo) != codigo:
+            return False
+        s = anualizar(F, codigo, como)
+        if s.empty:
+            return False
+        fin, detalle = int(s.index.max()), [texto_tmac(s)]
+        if unidad == "indice":
+            encabezado = f"{titulo}<sup>{sup}</sup>"
+            if codigo != sector:
+                p = participacion_censos(codigo, sector, "ingresos" if titulo.startswith("Ingresos") else "po")
+                if pd.notna(p):
+                    detalle.append(f"Participación: {p:.1f}% del sector {sector} (Censos 2024).")
+                    notas.add("censos")
+                else:
+                    detalle.append("Participación: n.d.")
+        else:
+            v = s[fin]
+            monto = {"mdp": texto_monto, "miles": lambda x: texto_monto(x / 1e3)}.get(unidad, texto_personas)(v)
+            encabezado = f"{titulo}<sup>{sup}</sup>: {monto} ({fin})."
+            es_total = codigo == sector
+            ref = F.raiz if es_total else sector
+            # En la EMIM y la ENEC la raíz es el propio sector: no hay un total nacional con el cual comparar
+            if ref != codigo and ref in F.wide.columns:
+                p = cociente(v, anualizar(F, ref, como).get(fin, np.nan)) * 100
+                if pd.notna(p):
+                    detalle.append(f"Participación: {p:.1f}% del " + ("total nacional" if es_total else f"sector {sector}")
+                                   + f" ({fin}).")
+        indicadores.append({"titulo": encabezado, "detalle": detalle})
+        notas.add(nombre.split(" · ")[0])
+        return True
+
+    # PIB: los trimestres vienen a tasa anual, por eso el dato del año es su promedio
+    agregar("PIB trimestral (precios constantes)", "PIB", "mean", "mdp", "1")
+    if codigo == sector:
+        agregar("Puestos de trabajo ocupados remunerados", "Puestos de trabajo remunerados, dependientes de la razón social",
+                "sum", "personas", "3")
+    hay_encuesta = [agregar(n, t, c, u, "4") for n, t, c, u in ENCUESTAS_LAMINA
+                    if codigo != sector or u != "indice"]
+    if codigo != sector and not any(hay_encuesta):  # sin encuesta, los puestos remunerados dan la ocupación
+        agregar("Puestos de trabajo ocupados remunerados", "Puestos de trabajo remunerados, dependientes de la razón social",
+                "sum", "personas", "3")
+    return {"codigo": codigo, "nombre": TITULOS.get(codigo, codigo), "indicadores": indicadores}, notas
+
+
+def caja_lamina(codigo: str) -> dict | None:
+    """Recuadro con los hermanos SCIAN de la actividad. Para subrama y clase se listan las subramas de la rama."""
+    anc = get_ancestros(codigo)
+    if nivel_de(codigo) == "Sector":
+        padre, elegido = codigo, None
+    else:
+        elegido = codigo[:5] if len(codigo) > 5 else codigo
+        padre = anc[anc.index(elegido) + 1]
+    hijos = HIJOS_NAV.get(padre, [])
+    if not hijos:
+        return None
+    # Se quita el arranque común de los nombres («Comercio al por mayor de …») para que la lista sea legible
+    palabras = [TITULOS[h].split() for h in hijos]
+    comun = 0
+    while len(hijos) > 1 and all(len(w) > comun + 1 and w[comun] == palabras[0][comun] for w in palabras):
+        comun += 1
+    comun = comun if comun >= 3 and palabras[0][comun - 1] == "de" else 0
+    nombres = [" ".join(w[comun:]) for w in palabras]
+    niv_p, niv_h, n = nivel_de(padre).lower(), nivel_de(hijos[0]).lower(), len(hijos)
+    plural = {"subsector": "subsectores"}.get(niv_h, niv_h + "s")
+    intro = f"{'La' if niv_p in ('rama', 'subrama') else 'El'} {niv_p} {padre} incluye {n} {niv_h if n == 1 else plural}"
+    intro += f" de {' '.join(palabras[0][:comun]).removesuffix(' de')}:" if comun else ":"
+    return {"intro": intro, "elegido": elegido, "hijos": [(h, corto(x[:1].upper() + x[1:], 60 if n <= 10 else 38)) for h, x in zip(hijos, nombres)]}
+
+
+def nombre_empresa(razon: str) -> str:
+    """«PRODUCTOS VERDE VALLE» → «Productos Verde Valle» (deja en mayúsculas siglas y formas societarias)."""
+    menores = {"DE", "DEL", "LA", "LAS", "LOS", "EL", "Y", "E", "EN", "PARA", "POR", "A"}
+    siglas = {"SA", "CV", "RL", "SAB", "SAPI", "SC", "AC", "SPR", "SOFOM", "ENR", "IMSS", "ISSSTE"}
+    salida = []
+    for i, w in enumerate(razon.split()):
+        if w in menores and i:
+            salida.append(w.lower())
+        elif w in siglas or "." in w or not set(w) & set("AEIOUÁÉÍÓÚ"):
+            salida.append(w)
+        else:
+            salida.append(w.capitalize())
+    return " ".join(salida)
+
+
+def razones_lamina(codigo: str, n: int = 12) -> list[str]:
+    """Las n razones sociales con más establecimientos de 251 y más personas (luego, de más de 100), en orden alfabético."""
+    r = ubicar(RUTA_DENUE_RAZONES)
+    if r is None:
+        return []
+    d = cargar_denue_razones(str(r), r.stat().st_mtime)
+    d = d[d["clase_scian"].str.startswith(prefijos(codigo)) & (d["raz_social"] != "SIN RAZÓN SOCIAL")]
+    if not d["sector_publico"].all():  # como en la ficha, sin sector público (salvo en actividades solo públicas)
+        d = d[~d["sector_publico"]]
+    t = (d.assign(muy_grandes=d["establecimientos"].where(d["estrato"].str.startswith("251"), 0))
+          .groupby("raz_social", as_index=False)[["muy_grandes", "establecimientos"]].sum()
+          .sort_values(["muy_grandes", "establecimientos", "raz_social"], ascending=[False, False, True]).head(n))
+    return sorted(nombre_empresa(x) for x in t["raz_social"])
+
+
+def denue_lamina(codigo: str) -> dict | None:
+    anc, sub = resolver_denue(codigo)
+    if anc is None:
+        return None
+    por_tam = sub.groupby("tamano")["total_establecimientos"].sum()
+    grandes = sub[sub["tamano"].isin(TAMANOS_GRANDES)].groupby("estado")["total_establecimientos"].sum()
+    conteo = [{"entidad": e, "geo": CVE_A_GEO[c], "n": float(grandes.get(c, 0))} for c, e in ENTIDADES.items()]
+    estados = estados_lamina()
+    r = ubicar(RUTA_DENUE)
+    d = cargar_denue(str(r), r.stat().st_mtime)
+    ue = pd.Series({"TOTAL": d["total_establecimientos"].sum(),
+                    **{a: filtrar_denue(d, a)["total_establecimientos"].sum() for a in get_ancestros(anc)}})
+    return {"codigo": anc, "nombre": TITULOS.get(anc, anc),
+            "mapa": None if estados is None else (svg_mapa(conteo, estados) if grandes.sum() > 0 else ""),
+            "razones": razones_lamina(anc),
+            "tamanos": [(t, float(por_tam.reindex(e).sum())) for t, e in TAMANOS_LAMINA.items()],
+            "vinetas": vinetas_participacion_ue(ue, anc)}
+
+
+@st.cache_data(show_spinner=False)
+def cargar_gastos_emec(ruta: str, mtime: float) -> pd.DataFrame:  # noqa: ARG001
+    """Gastos por consumo de bienes y servicios (K000A, índice): promedio anual, solo años completos."""
+    d = pd.read_csv(ruta, dtype=str, usecols=["CODIGO_ACTIVIDAD", "ANIO", "MES", "K000A"])
+    d["K000A"] = pd.to_numeric(d["K000A"], errors="coerce")
+    g = d.groupby(["ANIO", "CODIGO_ACTIVIDAD"])["K000A"].agg(["mean", "count"])
+    t = g["mean"].where(g["count"] == 12).unstack()
+    t.index = t.index.astype(int)
+    return t
+
+
+BASE_LAMINA = 2018
+# (título, [(fuente, nombre de la serie, cómo se anualiza)], nota). Se usa la primera opción que cubra la actividad.
+PRODUCCION_LAMINA = [
+    ("Ingresos y gastos totales", [("EMEC · Ingresos por suministro de bienes y servicios",
+                                    "Ingresos por suministro de bienes y servicios", "mean")],
+     "Encuesta Mensual sobre Empresas Comerciales, promedio anual"),
+    ("Ingresos totales", [("EMS · Ingresos por suministro de bienes y servicios",
+                           "Ingresos por suministro de bienes y servicios", "mean")],
+     "Encuesta Mensual de Servicios, promedio anual (los archivos no incluyen gastos)"),
+    ("Producción", [("EMIM · Valor de producción", "Valor de producción (pesos corrientes)", "sum"),
+                    ("EMIM · Índice de volumen físico", "Volumen físico", "mean")],
+     "Encuesta Mensual de la Industria Manufacturera"),
+    ("Valor de la producción de obras", [("ENEC · Valor de la producción de obras", "Valor de las obras", "sum")],
+     "Encuesta Nacional de Empresas Constructoras, valores constantes"),
+    ("PIB", [("PIB trimestral (precios constantes)", "PIB", "mean")], "INEGI, valores constantes"),
+]
+OCUPACION_LAMINA = [
+    *[("Personal ocupado total", [(f"{e} · Personal ocupado", "Personal ocupado", "mean")], f"{n}, promedio anual")
+      for e, n in (("EMEC", "Encuesta Mensual sobre Empresas Comerciales"), ("EMS", "Encuesta Mensual de Servicios"),
+                   ("EMIM", "Encuesta Mensual de la Industria Manufacturera"))],
+    ("Puestos de trabajo remunerados", [("Puestos de trabajo ocupados remunerados", "Puestos", "sum")],
+     "INEGI, Sistema de Cuentas Nacionales; el último año es preliminar"),
+]
+
+
+def grafica_lamina(codigo: str, opciones: list) -> dict | None:
+    """Índices anuales (2018 = 100) del código o, si no se publica, de su nivel superior más cercano."""
+    for titulo, fuentes, nota in opciones:
+        series, clave = [], None
+        for nombre, etiqueta, como in fuentes:
+            F = obtener(nombre)
+            c = F.resolver(codigo)
+            # Los agregados propios de cada encuesta (p. ej. «Comercio 43 y 46») no son un nivel SCIAN
+            if c is None or not es_codigo(c) or (clave is not None and c != clave):
+                continue
+            s = anualizar(F, c, como)
+            pares = [(etiqueta, s)]
+            if nombre.startswith("EMEC · Ingresos"):
+                r = ubicar(RUTA_EMEC_GASTOS)
+                g = cargar_gastos_emec(str(r), r.stat().st_mtime) if r is not None else pd.DataFrame()
+                if c in g.columns:
+                    pares.append(("Gastos por consumo de bienes y servicios", g[c]))
+            for e, x in pares:
+                x = x.loc[BASE_LAMINA:].dropna()
+                if len(x) > 1 and x.index[0] == BASE_LAMINA and x.iloc[0] > 0:
+                    series.append({"nombre": e, "valores": {int(a): float(v) for a, v in (x / x.iloc[0] * 100).items()}})
+                    clave = c
+        if series:
+            if titulo == "Ingresos y gastos totales" and len(series) == 1:
+                titulo = series[0]["nombre"]
+            return {"titulo": titulo, "codigo": clave, "nombre": TITULOS.get(clave, clave), "series": series,
+                    "nota": nota, "unidad": f"{'Índices' if len(series) > 1 else 'Índice'}, {BASE_LAMINA}=100"}
+    return None
+
+
+def ied_lamina(codigo: str, fin: tuple[int, int] | None) -> dict | None:
+    """IED acumulada desde el 1T de tres años antes hasta `fin` (año, trimestre), por sector, subsector y rama."""
+    df, acum = datos_ied()
+    if df is None or fin is None:
+        return None
+    ini = (max(int(df["anio"].min()), fin[0] - 3), 1)
+    niveles = []
+    for c, p in niveles_ied(codigo, set(df["codigo"])):
+        monto, monto_p = monto_periodo_ied(acum, c, ini, fin), monto_periodo_ied(acum, p, ini, fin)
+        part = cociente(monto, monto_p)
+        de = "de la IED total" if p == TOTAL_IED else f"del {nivel_de(p).lower()} {p}"
+        ok = pd.notna(part) and monto >= 0 and monto_p > 0 and part <= 1
+        niveles.append({"codigo": c, "nombre": TITULOS.get(c, c), "monto": f"{fmt(monto, 0)} mdd", "de": de,
+                        "part": float(part) if ok else None,
+                        "aviso": "Desinversión neta en el periodo." if pd.notna(monto) and monto < 0
+                        else f"Sin participación {de}: el nivel superior tiene desinversión neta o un monto menor."})
+    if not niveles:
+        return None
+    return {"rotulo": f"{etiqueta_trim(*ini, True)} – {fin[1]}T{fin[0]}", "niveles": niveles}
+
+
+def selector_ied_lamina() -> tuple[int, int] | None:
+    """Trimestre final de la IED de la lámina (por defecto, el último publicado)."""
+    df, acum = datos_ied()
+    if df is None:
+        return None
+    a_min = int(df["anio"].min())
+    ops = [(int(a), int(t)) for a, t in sorted(set(zip(df["anio"], df["trimestre"])), reverse=True)
+           if periodo_valido_ied(acum, (max(a_min, a - 3), 1), (a, t))]
+    return st.selectbox("IED acumulada hasta", ops, format_func=lambda x: f"{x[1]}T{x[0]}", key="ied_fin_lamina", width=220)
+
+
+def datos_lamina_2(codigo: str, fin_ied: tuple[int, int] | None) -> dict:
+    prod, ocup = grafica_lamina(codigo, PRODUCCION_LAMINA), grafica_lamina(codigo, OCUPACION_LAMINA)
+    notas = ["Fuente: elaborado con información del INEGI y la Secretaría de Economía. 1/ RNIE, millones de dólares; "
+             "cifras originalmente publicadas. Las confidenciales cuentan como 0."]
+    notas += [f"{i}/ {g['nota']}." for i, g in ((2, prod), (3, ocup)) if g]
+    return {"titulo": TITULOS.get(codigo, codigo), "codigo": codigo, "ied": ied_lamina(codigo, fin_ied),
+            "produccion": prod, "ocupacion": ocup, "notas": " ".join(notas)}
+
+
+def seccion_presentacion(codigo: str) -> None:
+    niveles = [a for a in reversed(get_ancestros(codigo)) if nivel_de(a) in ("Sector", "Subsector", "Rama")]
+    bloques, usadas = [], set()
+    for a in niveles:
+        b, u = bloque_lamina(a, niveles[0])
+        bloques.append(b)
+        usadas |= u
+    encuesta = {"EMIM": "Encuesta Mensual de la Industria Manufacturera, valores corrientes",
+                "EMEC": "Encuesta Mensual sobre Empresas Comerciales, índices (promedio anual)",
+                "EMS": "Encuesta Mensual de Servicios, índices (promedio anual)",
+                "ENEC": "Encuesta Nacional de Empresas Constructoras, valores constantes, según los tipos de obra asignados"}
+    n4 = "; ".join(v for k, v in encuesta.items() if k in usadas)
+    if "censos" in usadas:
+        n4 += ". Participaciones: Censos Económicos 2024 (datos de 2023), porque la encuesta solo publica índices"
+    notas = ["Fuente: elaborado con información del INEGI. 1/ Valores constantes; promedio de los trimestres del año.",
+             "2/ TMAC: Tasa Media Anual de Crecimiento, promedio simple de las tasas anuales."]
+    if "Puestos de trabajo ocupados remunerados" in usadas:
+        notas.append("3/ Sistema de Cuentas Nacionales; el último año es preliminar.")
+    if n4:
+        notas.append(f"4/ {n4}.")
+    notas.append("5/ DENUE, establecimientos con más de 100 personas ocupadas. 6/ DENUE.")
+    D = denue_lamina(codigo)
+    if D and D["codigo"] != codigo:
+        notas.append(f"El DENUE no tiene registros para {codigo}; se muestra {D['codigo']}.")
+    # st.iframe y no st.html: st.html elimina los SVG (mapa y dona). Todo texto de datos va escapado en lamina.py
+    lamina_1 = {"titulo": TITULOS.get(codigo, codigo), "codigo": codigo, "bloques": bloques,
+                "caja": caja_lamina(codigo), "denue": D, "notas": " ".join(notas)}
+    fin_ied = selector_ied_lamina()
+    st.iframe(html_presentacion(lamina_1, datos_lamina_2(codigo, fin_ied)),
+              alt=f"Láminas de {codigo} · {TITULOS.get(codigo, codigo)}")
+
+
+# --------------------------------------------------------------------------------------
 # Selector SCIAN en cascada (como dash.py)
 # --------------------------------------------------------------------------------------
 @st.cache_resource(show_spinner=False)
@@ -1859,66 +2203,75 @@ DIAG.append({"Fuente": "Inversión Extranjera Directa (SE)", "Disponible": disp_
              "Tipo": ("Exacto" if niv_ied[-1][0] == CODIGO else "Aproximado") if niv_ied else "—",
              "Último periodo": f"{int(_ult['trimestre'])}T{int(_ult['anio'])}" if niv_ied else "—"})
 
-# Resumen de cobertura: qué fuente aporta dato, a qué nivel, y cuáles no tienen
-DF_DIAG = pd.DataFrame(DIAG)
-con_dato = DF_DIAG[DF_DIAG["Disponible"] == "Sí"]
-sin_dato = DF_DIAG[DF_DIAG["Disponible"] != "Sí"]
-st.markdown(f"**{len(con_dato)} de {len(DF_DIAG)} fuentes** tienen información para "
-            f"`{CODIGO}` (exacta, calculada o de un nivel superior).")
-with st.expander("📋 Cobertura de fuentes para este código", expanded=True):
-    st.dataframe(DF_DIAG, hide_index=True, width="stretch")
-    st.caption("Exacto = la fuente publica el código · Suma de componentes = se calcula sumando lo publicado "
-               "debajo · Tipos de obra ENEC = suma de los tipos de obra asignados · Aproximado = se muestra el "
-               "nivel superior más cercano con dato («Nivel del dato» indica de qué nivel viene).")
-if con_dato.empty:
-    st.warning(f"Ninguna fuente tiene datos para {CODIGO} ni para sus niveles superiores.")
-for _, r in sin_dato.iterrows():
-    if r["Disponible"].startswith("Error"):
-        st.error(f"**{r['Fuente']}**: {r['Disponible']}")
-    elif r["Disponible"].startswith("Sin dato"):
-        st.info(f"**{r['Fuente']}** cubre este sector pero no publica datos para {CODIGO} "
-                "ni para ninguno de sus niveles superiores.")
-# Las fuentes que «No cubren este sector» solo se listan en la tabla para no saturar la ficha.
+tab_ficha, tab_presentacion = st.tabs(["Ficha completa", "Presentación"])
 
-num = 0
-for titulo, fuentes in SECCIONES:
-    aplicables = [f for f in fuentes if APLICA[f]]
-    if not aplicables:
-        continue
-    num += 1
-    st.divider()
-    titulo_pildora(f"{num} · {titulo}")
-    for j, f in enumerate(aplicables):
-        if j:
-            st.markdown("<div style='margin-top:1.5rem'></div>", unsafe_allow_html=True)
+with tab_presentacion:
+    try:
+        seccion_presentacion(CODIGO)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo mostrar la presentación: {e}")
+
+with tab_ficha:
+    # Resumen de cobertura: qué fuente aporta dato, a qué nivel, y cuáles no tienen
+    DF_DIAG = pd.DataFrame(DIAG)
+    con_dato = DF_DIAG[DF_DIAG["Disponible"] == "Sí"]
+    sin_dato = DF_DIAG[DF_DIAG["Disponible"] != "Sí"]
+    st.markdown(f"**{len(con_dato)} de {len(DF_DIAG)} fuentes** tienen información para "
+                f"`{CODIGO}` (exacta, calculada o de un nivel superior).")
+    with st.expander("📋 Cobertura de fuentes para este código", expanded=True):
+        st.dataframe(DF_DIAG, hide_index=True, width="stretch")
+        st.caption("Exacto = la fuente publica el código · Suma de componentes = se calcula sumando lo publicado "
+                   "debajo · Tipos de obra ENEC = suma de los tipos de obra asignados · Aproximado = se muestra el "
+                   "nivel superior más cercano con dato («Nivel del dato» indica de qué nivel viene).")
+    if con_dato.empty:
+        st.warning(f"Ninguna fuente tiene datos para {CODIGO} ni para sus niveles superiores.")
+    for _, r in sin_dato.iterrows():
+        if r["Disponible"].startswith("Error"):
+            st.error(f"**{r['Fuente']}**: {r['Disponible']}")
+        elif r["Disponible"].startswith("Sin dato"):
+            st.info(f"**{r['Fuente']}** cubre este sector pero no publica datos para {CODIGO} "
+                    "ni para ninguno de sus niveles superiores.")
+    # Las fuentes que «No cubren este sector» solo se listan en la tabla para no saturar la ficha.
+
+    num = 0
+    for titulo, fuentes in SECCIONES:
+        aplicables = [f for f in fuentes if APLICA[f]]
+        if not aplicables:
+            continue
+        num += 1
+        st.divider()
+        titulo_pildora(f"{num} · {titulo}")
+        for j, f in enumerate(aplicables):
+            if j:
+                st.markdown("<div style='margin-top:1.5rem'></div>", unsafe_allow_html=True)
+            try:
+                seccion_fuente(f, CODIGO, key=f"s{num}_{j}")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"No se pudo mostrar {f}: {e}")
+
+    if niv_ied:
+        num += 1
+        st.divider()
+        titulo_pildora(f"{num} · Inversión Extranjera Directa")
         try:
-            seccion_fuente(f, CODIGO, key=f"s{num}_{j}")
+            seccion_ied(CODIGO, key="ied")
         except Exception as e:  # noqa: BLE001
-            st.error(f"No se pudo mostrar {f}: {e}")
+            st.error(f"No se pudo mostrar la IED: {e}")
 
-if niv_ied:
-    num += 1
-    st.divider()
-    titulo_pildora(f"{num} · Inversión Extranjera Directa")
-    try:
-        seccion_ied(CODIGO, key="ied")
-    except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo mostrar la IED: {e}")
+    if anc_censos:
+        num += 1
+        st.divider()
+        titulo_pildora(f"{num} · Unidades económicas y personal ocupado por entidad (Censos Económicos 2024)")
+        try:
+            seccion_censos(CODIGO, key="censos")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo mostrar los Censos Económicos: {e}")
 
-if anc_censos:
-    num += 1
-    st.divider()
-    titulo_pildora(f"{num} · Unidades económicas y personal ocupado por entidad (Censos Económicos 2024)")
-    try:
-        seccion_censos(CODIGO, key="censos")
-    except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo mostrar los Censos Económicos: {e}")
-
-if anc_denue:
-    num += 1
-    st.divider()
-    titulo_pildora(f"{num} · Establecimientos (DENUE)")
-    try:
-        seccion_denue(CODIGO, key="denue")
-    except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo mostrar el DENUE: {e}")
+    if anc_denue:
+        num += 1
+        st.divider()
+        titulo_pildora(f"{num} · Establecimientos (DENUE)")
+        try:
+            seccion_denue(CODIGO, key="denue")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo mostrar el DENUE: {e}")
