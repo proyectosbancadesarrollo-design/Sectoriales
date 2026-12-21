@@ -44,7 +44,7 @@ indicadores = {
         "720062": "4361 Comercio al por mayor de camiones y de partes y refacciones nuevas para automóviles, camionetas y camiones",
         "720063": "437 Intermediación de comercio al por mayor",
         "718506": "46 Comercio al por menor",
-        "7200065": "461 Comercio al por menor de abarrotes, alimentos, bebidas, hielo y tabaco",
+        "720065": "461 Comercio al por menor de abarrotes, alimentos, bebidas, hielo y tabaco",
         "720066": "4611 Comercio al por menor de abarrotes y alimentos",
         "720067": "4612 Comercio al por menor de bebidas, hielo y tabaco",
         "720068": "462 Comercio al por menor en tiendas de autoservicio y departamentales",
