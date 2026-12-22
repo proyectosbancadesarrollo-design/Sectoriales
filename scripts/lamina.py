@@ -275,11 +275,8 @@ def svg_media_dona(part: float, monto: str, de: str) -> str:
             f"<text x='55' y='71' text-anchor='middle' font-size='10' font-weight='700' fill='{t}'>{_e(monto)}</text></svg>")
 
 
-def svg_lineas(series: list[dict]) -> str:
-    """Líneas anuales; series = [{"nombre", "valores": {año: índice}}], como máximo dos."""
-    ancho, alto, x0, x1, y0, y1 = 560, 235, 34, 520, 12, 188
-    colores, texto = [COLORES["titulo"], COLORES["acento"]], COLORES["texto"]
-    anios = sorted({a for s in series for a in s["valores"]})
+def escala_eje(series: list[dict]) -> tuple[float, float, float]:
+    """(mínimo, máximo, paso) del eje vertical; siempre incluye el 100."""
     vals = [v for s in series for v in s["valores"].values()] + [100]
     amplitud = max(vals) - min(vals) or 1
     base = 10 ** math.floor(math.log10(amplitud / 5))
@@ -287,6 +284,15 @@ def svg_lineas(series: list[dict]) -> str:
     v0, v1 = math.floor(min(vals) / paso) * paso, math.ceil(max(vals) / paso) * paso
     if v0 == v1:
         v1 += paso
+    return v0, v1, paso
+
+
+def svg_lineas(series: list[dict]) -> str:
+    """Líneas anuales; series = [{"nombre", "valores": {año: índice}}], como máximo dos."""
+    ancho, alto, x0, x1, y0, y1 = 560, 235, 34, 520, 12, 188
+    colores, texto = [COLORES["titulo"], COLORES["acento"]], COLORES["texto"]
+    anios = sorted({a for s in series for a in s["valores"]})
+    v0, v1, paso = escala_eje(series)
 
     def px(a):
         return x0 + 12 + (x1 - x0 - 24) * (a - anios[0]) / max(anios[-1] - anios[0], 1)

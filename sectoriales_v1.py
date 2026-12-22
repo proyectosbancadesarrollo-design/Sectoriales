@@ -48,6 +48,7 @@ from __future__ import annotations
 import difflib
 import html
 import unicodedata
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +63,11 @@ from scripts.ied import acumulados as acumulados_ied
 from scripts.ied import monto_periodo as monto_periodo_ied
 from scripts.ied import periodo_valido as periodo_valido_ied
 from scripts.lamina import html_presentacion, proyectar_estados, svg_mapa
+
+try:  # solo para descargar la presentación: si faltan python-pptx o reportlab, el tablero funciona sin esos botones
+    from scripts.descargas_lamina import presentacion_pdf, presentacion_pptx
+except ImportError:
+    presentacion_pdf = presentacion_pptx = None
 
 st.set_page_config(page_title="Ficha sectorial SCIAN", page_icon="📊", layout="wide",
                    initial_sidebar_state="expanded")
@@ -149,6 +155,17 @@ SECCIONES = [
 
 MESES = {1: "Ene", 2: "Feb", 3: "Mar", 4: "Abr", 5: "May", 6: "Jun",
          7: "Jul", 8: "Ago", 9: "Sep", 10: "Oct", 11: "Nov", 12: "Dic"}
+# Plotly escribe las fechas en inglés salvo que se le dé el idioma; así los meses salen en español en el eje
+# y al pasar el cursor, también al hacer zoom. Los números conservan el formato 1,234.5
+CONFIG_ES = {"locale": "es", "locales": {"es": {"dictionary": {}, "format": {
+    "days": ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"],
+    "shortDays": ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"],
+    "months": ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre",
+               "Octubre", "Noviembre", "Diciembre"],
+    "shortMonths": list(MESES.values()),
+    "date": "%d/%m/%Y", "decimal": ".", "thousands": ","}}}}
+# Leyenda arriba de la gráfica: abajo se encimaba con las etiquetas de los meses
+LEYENDA_ARRIBA = dict(orientation="h", yanchor="bottom", y=1.03, x=0, xanchor="left")
 
 ENTIDADES = {
     "01": "Aguascalientes", "02": "Baja California", "03": "Baja California Sur", "04": "Campeche",
@@ -652,6 +669,21 @@ def cociente(a, b) -> float:
     return a / b if b is not None and pd.notna(b) and b != 0 and pd.notna(a) else np.nan
 
 
+def etq_participacion(nombre: str, inicio: str = "Participación") -> str:
+    """Rótulo de la participación en el nivel superior, con el nombre de esa actividad."""
+    return f"{inicio} en «{str(nombre).strip()}»"
+
+
+def fila_tarjetas(n: int, key: str):
+    """Fila de n tarjetas cuyo rótulo puede ocupar varios renglones (los nombres SCIAN son largos y
+    st.metric los corta con «…»). Se alinean abajo para que las cifras queden a la misma altura."""
+    clave_css = f"tarjetas_{key}"
+    fila = st.container(key=clave_css)
+    fila.html(f"<style>.st-key-{clave_css} label p, .st-key-{clave_css} label div "
+              "{white-space: normal; overflow: visible;}</style>")
+    return fila.columns(n, vertical_alignment="bottom")
+
+
 def badge(texto: str, tipo: str) -> str:
     color = {"Exacto": "#375B4E", "Suma de componentes": "#977547", "Tipos de obra ENEC": "#761B37",
              "Aproximado": "#B82A56", "Sin dato": "#94A3B8"}.get(tipo, "#94A3B8")
@@ -834,7 +866,7 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
     v_per = (cociente(v_ref, wide[clave].get(f_prev, np.nan)) - 1) * 100
     padre = F.padre(clave)
     padre = padre if padre in wide.columns else None
-    k = st.columns(5)
+    k = fila_tarjetas(5, key)
     k[0].metric(f"Valor en {ref_lbl}", fmt(v_ref, 0 if F.freq == "A" else (1 if F.aditivo else 2)), help=unidades)
     k[1].metric("Variación % anual", pct(v_yoy), help=f"vs. mismo {F.periodo} del año previo"
                 if F.freq != "A" else "vs. año previo")
@@ -847,8 +879,9 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
     if F.aditivo:  # en las fuentes que publican índices no se muestran participaciones
         nom_total = F.nombre_de(F.raiz)
         v_padre = wide[padre].get(fref, np.nan) if padre else np.nan
-        k[3].metric("Participación en el padre", "—" if not padre else pct(cociente(v_ref, v_padre) * 100),
-                    help=None if not padre else f"Padre: {F.nombre_de(padre)}")
+        k[3].metric(etq_participacion(F.nombre_de(padre)) if padre else "Participación en el nivel superior",
+                    "—" if not padre else pct(cociente(v_ref, v_padre) * 100),
+                    help=None if not padre else f"Nivel superior: {F.etq(padre)}")
         k[4].metric("Participación en el total", pct(cociente(v_ref, wide[F.raiz].get(fref, np.nan)) * 100),
                     help=f"Total: {nom_total}")
 
@@ -934,11 +967,11 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
                                          hovertemplate="%{y:+.2f} %"))
                 fig.add_hline(y=0, line_width=1, line_color="#bdbdbd")
                 fig.update_layout(template="plotly_white", hovermode="x unified", height=440,
-                                  barmode="relative", bargap=0.3, margin=dict(l=10, r=10, t=10, b=10),
-                                  legend=dict(orientation="h", yanchor="top", y=-0.12, x=0),
+                                  barmode="relative", bargap=0.3, margin=dict(l=10, r=45, t=10, b=10),
+                                  legend=LEYENDA_ARRIBA, modebar=dict(orientation="v"),
                                   xaxis=dict(type="category", showgrid=False),
                                   yaxis=dict(title="Puntos porcentuales", gridcolor="#ececec", zeroline=False))
-                st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"contrib_t_{key}")
+                st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"contrib_t_{key}", config=CONFIG_ES)
 
     # Series
     with tabs["Series"]:
@@ -998,10 +1031,11 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
             fig.add_hline(y=100, line_width=1, line_color="#bdbdbd")
         eje_y = unidades if MODO == "Niveles" else ("Índice" if MODO.startswith("Índice") else "%")
         fig.update_layout(template="plotly_white", hovermode="x unified", height=440,
-                          margin=dict(l=10, r=10, t=10, b=10),
-                          legend=dict(orientation="h", yanchor="top", y=-0.08, x=0),
-                          xaxis=dict(showgrid=False), yaxis=dict(title=eje_y, gridcolor="#ececec", zeroline=False))
-        st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"series_{key}")
+                          margin=dict(l=10, r=45, t=10, b=10),
+                          legend=LEYENDA_ARRIBA, modebar=dict(orientation="v"),
+                          xaxis=dict(showgrid=False, hoverformat={"A": "%Y", "Q": "%Y/T%q"}.get(F.freq, "%b %Y")),
+                          yaxis=dict(title=eje_y, gridcolor="#ececec", zeroline=False))
+        st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"series_{key}", config=CONFIG_ES)
 
     # Tabla
     with tabs["Tabla"]:
@@ -1033,9 +1067,9 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
             config = {"Var. % anual": st.column_config.NumberColumn(format="%.2f")}
             if F.aditivo:
                 datos_arbol["Valor"] = [v_f[c] for c, _, _ in filas]
-                datos_arbol["% del padre"] = [v_f[c] / v_f[p] * 100 if p is not None else np.nan for c, _, p in filas]
+                datos_arbol["% del nivel superior"] = [v_f[c] / v_f[p] * 100 if p is not None else np.nan for c, _, p in filas]
                 config["Valor"] = st.column_config.NumberColumn(format="%.0f")
-                config["% del padre"] = st.column_config.ProgressColumn(format="%.2f %%", min_value=0, max_value=100)
+                config["% del nivel superior"] = st.column_config.ProgressColumn(format="%.2f %%", min_value=0, max_value=100)
             else:
                 datos_arbol["Índice"] = [v_f[c] for c, _, _ in filas]
                 config["Índice"] = st.column_config.NumberColumn(format="%.2f")
@@ -1278,11 +1312,12 @@ def seccion_denue(codigo: str, key: str) -> None:
     tot_padre = filtrar_denue(d_all, padre_d)["total_establecimientos"].sum() if padre_d else tot_todo
     micro = sub.loc[sub["tamano"].isin(TAMANOS[:2]), "total_establecimientos"].sum()
 
-    k = st.columns(6)
+    k = fila_tarjetas(6, key)
     k[0].metric(f"Establecimientos · {entidad}", fmt(total, 0))
-    k[1].metric("Participación en el padre", pct(cociente(total, tot_padre) * 100),
-                help=(f"Padre: {padre_d} · {TITULOS.get(padre_d, padre_d)}" if padre_d
-                      else f"Es un sector: su padre es el total de establecimientos ({entidad})."))
+    k[1].metric(etq_participacion(TITULOS.get(padre_d, padre_d) if padre_d else "Total de establecimientos"),
+                pct(cociente(total, tot_padre) * 100),
+                help=(f"Nivel superior: {padre_d} · {TITULOS.get(padre_d, padre_d)}" if padre_d
+                      else f"Es un sector: su nivel superior es el total de establecimientos ({entidad})."))
     k[2].metric(f"Participación en el sector {sector}", pct(cociente(total, tot_sector) * 100))
     k[3].metric("Participación en el total", pct(cociente(total, tot_todo) * 100),
                 help=f"Total de establecimientos de todas las actividades ({entidad}).")
@@ -1486,12 +1521,13 @@ def seccion_censos(codigo: str, key: str) -> None:
     padre_c = next((a for a in get_ancestros(anc)[1:] if a in nac_cod.index), "TOTAL")
     ue_p, po_p = _ue_po_nac(padre_c)
     ue_t, po_t = _ue_po_nac("TOTAL")
-    ayuda_p = (f"Padre: {padre_c} · {TITULOS.get(padre_c, padre_c)}" if padre_c != "TOTAL"
-               else "Es un sector: su padre es el total nacional.")
-    p = st.columns(4)
-    p[0].metric("UE · participación en el padre", pct(cociente(ue_nac, ue_p) * 100), help=ayuda_p)
+    nom_p = TITULOS.get(padre_c, padre_c) if padre_c != "TOTAL" else "Total nacional"
+    ayuda_p = (f"Nivel superior: {padre_c} · {nom_p}" if padre_c != "TOTAL"
+               else "Es un sector: su nivel superior es el total nacional.")
+    p = fila_tarjetas(4, key)
+    p[0].metric(etq_participacion(nom_p, "UE · participación"), pct(cociente(ue_nac, ue_p) * 100), help=ayuda_p)
     p[1].metric("UE · participación en el total", pct(cociente(ue_nac, ue_t) * 100), help="Total nacional, todas las actividades.")
-    p[2].metric("PO · participación en el padre", pct(cociente(po_nac, po_p) * 100), help=ayuda_p)
+    p[2].metric(etq_participacion(nom_p, "PO · participación"), pct(cociente(po_nac, po_p) * 100), help=ayuda_p)
     p[3].metric("PO · participación en el total", pct(cociente(po_nac, po_t) * 100), help="Total nacional, todas las actividades.")
     st.caption("La TMAC no aplica a los Censos Económicos: solo se tiene un levantamiento (2024).")
     if ue_nac == 0:
@@ -2053,8 +2089,20 @@ def seccion_presentacion(codigo: str) -> None:
     # st.iframe y no st.html: st.html elimina los SVG (mapa y dona). Todo texto de datos va escapado en lamina.py
     lamina_1 = {"titulo": TITULOS.get(codigo, codigo), "codigo": codigo, "bloques": bloques,
                 "caja": caja_lamina(codigo), "denue": D, "notas": " ".join(notas)}
-    fin_ied = selector_ied_lamina()
-    st.iframe(html_presentacion(lamina_1, datos_lamina_2(codigo, fin_ied)),
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        lamina_2 = datos_lamina_2(codigo, selector_ied_lamina())
+        # Los archivos se generan al dar clic (data recibe una función), no en cada recarga
+        for etiqueta, ext, mime, generar in (
+                ("Descargar PowerPoint", "pptx",
+                 "application/vnd.openxmlformats-officedocument.presentationml.presentation", presentacion_pptx),
+                ("Descargar PDF", "pdf", "application/pdf", presentacion_pdf)):
+            if generar is None:
+                continue
+            st.download_button(etiqueta, partial(generar, lamina_1, lamina_2), f"presentacion_{codigo}.{ext}", mime,
+                               key=f"descarga_{ext}", icon=":material/download:", on_click="ignore")
+    if presentacion_pptx is None:
+        st.caption("Para descargar la presentación, instala las librerías: `pip install -r requirements.txt`")
+    st.iframe(html_presentacion(lamina_1, lamina_2),
               alt=f"Láminas de {codigo} · {TITULOS.get(codigo, codigo)}")
 
 
