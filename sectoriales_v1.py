@@ -34,6 +34,8 @@ Archivos (en `data/intermediate/`) y en qué sección se usan:
                           (lo genera `python scripts/ied.py` desde raw/2026_3T_Flujos_EF_OR_11A.xlsx)
     comercio_exterior.csv Exportaciones e importaciones anuales por producto TIGIE con su clase SCIAN (Banxico)
                           (lo genera `python scripts/comercio_exterior.py` desde raw/banxico_comercio)
+    trademap.csv          Exportaciones e importaciones anuales por rama (pestaña «Comercio internacional»)
+                          (lo genera `python scripts/trademap.py` desde raw/trademap)
     censos_ingresos.csv   Censos Económicos 2024 · Ingresos nacionales por código (pestaña «Presentación»)
                           (lo genera `python scripts/censos_ingresos.py` desde raw/censos/tr_ce_*_2024.csv)
     emec_ingresos.csv     EMEC · todos los índices por rama; de aquí salen los gastos (pestaña «Presentación»)
@@ -107,6 +109,7 @@ RUTA_DENUE_RAZONES = CARPETA / "denue_razones.csv"  # lo genera `python scripts/
 RUTA_CENSOS_PO = CARPETA / "censos_ue_po.csv"
 RUTA_IED = CARPETA / "ied.csv"  # lo genera `python scripts/ied.py`
 RUTA_COMERCIO = CARPETA / "comercio_exterior.csv"  # lo genera `python scripts/comercio_exterior.py`
+RUTA_TRADEMAP = CARPETA / "trademap.csv"  # lo genera `python scripts/trademap.py`
 RUTA_EMEC_GASTOS = CARPETA / "emec_ingresos.csv"  # columna K000A = gastos por consumo de bienes y servicios
 RUTA_CENSOS_INGRESOS = CARPETA / "censos_ingresos.csv"  # lo genera `python scripts/censos_ingresos.py`
 
@@ -2150,6 +2153,269 @@ def seccion_comercio(codigo: str, key: str) -> None:
 
 
 # --------------------------------------------------------------------------------------
+# Pestaña «Comercio internacional» (Trade Map o Banxico): suma de las ramas que se elijan, sin depender del selector SCIAN
+# --------------------------------------------------------------------------------------
+RAMAS_INICIALES = ["3113", "3114", "3119"]
+DESDE_INTERNACIONAL = 2022  # primer año que se muestra al abrir
+COLOR_INTERNACIONAL = {"exportaciones": "#487B78", "importaciones": "#B3E4D6", "saldo": "#D4C19C"}
+TRADE_MAP, CUBO = "Trade Map", "Cubo de Banxico"
+# El nombre de la fuente hace las veces del código SCIAN en la lista de la presentación y en el título de la lámina
+FUENTES_INTERNACIONAL = {
+    TRADE_MAP: "ITC, Trade Map (México con el mundo, 6 dígitos); INEGI, correlación TIGIE–SCIAN. Las subpartidas que "
+               "comparten varias ramas se reparten con el peso de cada rama en Banco de México.",
+    CUBO: FUENTE_COMERCIO,
+}
+MIN_COBERTURA = 0.5  # se avisa si Trade Map trae menos de la mitad de lo que Banxico reporta para la rama
+
+
+@st.cache_data(show_spinner="Leyendo Trade Map…")
+def cargar_trademap(ruta: str, mtime: float) -> pd.DataFrame:  # noqa: ARG001
+    return pd.read_csv(ruta, dtype={"rama": str}, encoding="utf-8-sig")
+
+
+@st.cache_data(show_spinner=False)
+def ramas_cubo(ruta: str, mtime: float) -> list[str]:
+    clases = cargar_comercio(ruta, mtime)[0]["clases"].unique()
+    return sorted({c[:4] for c in clases if c and len({k[:4] for k in c.split(";")}) == 1})
+
+
+def internacional_cubo(ramas: list[str]) -> pd.DataFrame:
+    """Mismas cifras que la sección «Comercio exterior» de la ficha, por rama; sin el año en curso, que está incompleto."""
+    r_ = ubicar(RUTA_COMERCIO)
+    partes = [comercio_de(str(r_), r_.stat().st_mtime, r)[0].reset_index().assign(rama=r) for r in ramas]
+    d = pd.concat(partes).rename(columns={"visible": "valor"})
+    return d[~d["anio"].isin(PARCIAL)]
+
+
+def nombres_ramas(ramas: list[str]) -> str:
+    """«A (3113), B (3114) y C (3119)»; con más de cuatro, solo los códigos."""
+    if len(ramas) > 4:
+        return f"{len(ramas)} ramas: {', '.join(ramas)}"
+    n = [f"{TITULOS.get(r, r)} ({r})" for r in ramas]
+    return n[0] if len(n) == 1 else f"{', '.join(n[:-1])} y {n[-1]}"
+
+
+def spec_internacional(t: pd.DataFrame, dec: int) -> dict:
+    """Datos y acomodo de rótulos, comunes a la pantalla y a la presentación. `t`: año × flujo, ya en la unidad final."""
+    e, m = t["exportaciones"], t["importaciones"]
+    s = e - m
+    amplitud = float(e.max() + m.max()) or 1
+    lado, claro = [], []
+    # El valor va dentro de la barra, en su extremo; si no cabe, afuera
+    cabe = {f: [bool(v > amplitud * 0.09) for v in t[f]] for f in ("exportaciones", "importaciones")}
+    for i, (v, exp_, imp) in enumerate(zip(s, e, m)):
+        # El rótulo del saldo se aleja del cero, salvo que ahí choque con el valor de la barra; si el saldo casi llega
+        # al extremo de la barra, el valor de la barra sale para dejarle el lugar
+        signo, tope, f = (1, exp_, "exportaciones") if v >= 0 else (-1, imp, "importaciones")
+        lado.append(signo if tope - abs(v) > amplitud * 0.15 else -signo)
+        if tope - abs(v) < amplitud * 0.09:
+            cabe[f][i] = False
+        claro.append(bool(0 < v + lado[-1] * amplitud * 0.05 < exp_))  # cae sobre la barra oscura: letra blanca
+    datos = {"exportaciones": e, "importaciones": m, "saldo": s}
+    return {"tipo": "balanza", "x": [str(a) for a in t.index], "dec": dec, "colores": dict(COLOR_INTERNACIONAL),
+            **{f: [float(v) for v in y] for f, y in datos.items()},
+            "textos": {f: [fmt(v, dec) for v in y] for f, y in datos.items()},
+            "cabe": cabe, "lado": lado, "claro": claro}
+
+
+def fig_internacional(t: pd.DataFrame, dec: int) -> go.Figure:
+    """Exportaciones hacia arriba, importaciones hacia abajo y saldo como línea. `t`: año × flujo, ya en la unidad final."""
+    g = spec_internacional(t, dec)
+    x, e, m, s = g["x"], t["exportaciones"], t["importaciones"], g["saldo"]
+    amplitud = (e.max() + m.max()) or 1
+    fig = go.Figure()
+    for f, nombre, signo, tinta in (("exportaciones", "Exportaciones", 1, "white"), ("importaciones", "Importaciones", -1, "black")):
+        fig.add_trace(go.Bar(x=x, y=(signo * t[f]).values, name=nombre, marker_color=COLOR_INTERNACIONAL[f], width=0.62,
+                             customdata=g["textos"][f], hovertemplate="%{x}: %{customdata}<extra>" + nombre + "</extra>"))
+        for i, (v, cabe) in enumerate(zip(t[f], g["cabe"][f])):
+            fig.add_annotation(x=i, y=signo * v, text=g["textos"][f][i], showarrow=False, yshift=signo * (-14 if cabe else 11),
+                               font=dict(size=13, color=tinta if cabe else "black"))
+    fig.add_trace(go.Scatter(x=x, y=s, name="Saldo comercial", mode="lines+markers", customdata=g["textos"]["saldo"],
+                             line=dict(color=COLOR_INTERNACIONAL["saldo"], width=2), marker=dict(size=9),
+                             hovertemplate="%{x}: %{customdata}<extra>Saldo comercial</extra>"))
+    for i, v in enumerate(s):
+        fig.add_annotation(x=i, y=v, text=g["textos"]["saldo"][i], showarrow=False, yshift=g["lado"][i] * 15,
+                           font=dict(size=13, color="white" if g["claro"][i] else "#404040"))
+    for i in range(len(x) + 1):  # marcas entre años sobre la línea del cero
+        fig.add_shape(type="line", x0=i - 0.5, x1=i - 0.5, y0=-amplitud * 0.012, y1=amplitud * 0.012,
+                      line=dict(color="black", width=1))
+    fig.add_shape(type="line", x0=-0.5, x1=len(x) - 0.5, y0=0, y1=0, line=dict(color="black", width=1))
+    fig.update_layout(template="plotly_white", barmode="overlay", height=430, showlegend=True,
+                      margin=dict(l=10, r=10, t=10, b=10),
+                      legend=dict(orientation="h", yanchor="top", y=-0.1, x=0.5, xanchor="center", font=dict(color="black")),
+                      xaxis=dict(type="category", showgrid=False, tickfont=dict(size=13, color="black"),
+                                 range=[-0.5, len(x) - 0.5]),
+                      yaxis=dict(visible=False, range=[-m.max() - amplitud * 0.08, e.max() + amplitud * 0.08]))
+    return fig
+
+
+def poner_internacional(graficas: list[dict]) -> None:
+    """Agrega gráficas a la presentación, sin repetir las que ya están."""
+    lista = st.session_state.setdefault("pres_graficas", [])
+    ya = {(g["codigo"], g["clave"]) for g in lista}
+    lista += [g for g in graficas if (g["codigo"], g["clave"]) not in ya]
+
+
+def grafica_internacional(t: pd.DataFrame, fuente: str, ramas: list[str], titulo: str, key: str) -> dict:
+    """Dibuja la gráfica con su botón para la presentación y devuelve su ficha. `t`: año × flujo, en dólares."""
+    escala, unidad = (1e9, "miles de millones de dólares") if t.to_numpy().max() >= 1e8 else (1e6, "millones de dólares")
+    dec = 2 if escala == 1e9 else 1
+    st.markdown(f"<div style='text-align:center;font-weight:600;line-height:1.35;'>{html.escape(titulo)}<br>"
+                f"<span style='font-weight:400;font-size:0.9em;'>({unidad})</span></div>", unsafe_allow_html=True)
+    st.plotly_chart(fig_internacional(t / escala, dec), width="stretch", key=key, config=CONFIG_ES)
+    anios = f"{t.index[0]}–{t.index[-1]}" if len(t) > 1 else str(t.index[0])
+    g = {"codigo": fuente, "clave": f"{', '.join(ramas)} · {anios}", "nombre": "Comercio internacional",
+         "titulo": f"{titulo} ({unidad}), {anios}", "fuente": FUENTES_INTERNACIONAL[fuente], "spec": spec_internacional(t / escala, dec)}
+    if leer_figura is not None:  # sin python-pptx o reportlab no hay presentación
+        puesta = any((o["codigo"], o["clave"]) == (g["codigo"], g["clave"]) for o in st.session_state.get("pres_graficas", []))
+        with st.container(horizontal=True, horizontal_alignment="center"):
+            if puesta:
+                st.button("Quitar de la presentación", key=f"pres_{key}", icon=":material/check:", on_click=quitar_grafica,
+                          args=(g["codigo"], g["clave"]))
+            else:
+                st.button("Agregar a la presentación", key=f"pres_{key}", icon=":material/add:",
+                          on_click=poner_internacional, args=([g],))
+    return g
+
+
+def nota_cubo() -> None:
+    with st.expander("Cómo se relacionan el SCIAN y el Cubo de Banxico", expanded=True, icon=":material/info:"):
+        st.markdown(
+            "El Cubo de Comercio Exterior del Banco de México no usa el SCIAN: clasifica **productos** con la tarifa mexicana "
+            "(TIGIE), a 8 o 10 dígitos. El SCIAN clasifica **actividades**. La tabla de correlación TIGIE–SCIAN del INEGI "
+            "asigna una clase SCIAN a cada uno de esos productos, así que los dos se unen **código por código**, sin repartir "
+            "montos entre ramas.\n\n"
+            "1. **Del producto a la rama.** El código TIGIE 1704.90.99.00 (dulces) tiene la clase 311340, que es de la rama "
+            "**3113**. Sus exportaciones de 2025, 1,232 millones de dólares, se suman a esa rama.\n"
+            "2. **Productos parecidos de ramas distintas** se separan con su propio código. En coliflor y brócoli, los "
+            "cortados (0704.10.03.01) van a la 3119 y los demás (0704.10.03.99) a la 1112.\n"
+            "3. **Códigos que ya no existen:** se buscan en las tablas del INEGI de 2018 a 2022 y su clase se actualiza al "
+            "SCIAN 2023. Si un código puede ser de varias ramas, no se suma a ninguna.\n"
+            "4. **Suma.** El monto de una rama es la suma de sus productos, y la gráfica agregada suma las ramas elegidas.\n\n"
+            "Quedan fuera los montos que Banxico reserva y los capítulos 98 y 99 (operaciones especiales).")
+
+
+def nota_trademap() -> None:
+    with st.expander("Cómo se obtienen las exportaciones e importaciones de una actividad SCIAN en Trade Map", expanded=True,
+                     icon=":material/info:"):
+        st.markdown(
+            "En Trade Map no se puede buscar una actividad SCIAN, porque ahí el comercio está clasificado por **producto** "
+            "(Sistema Armonizado, 6 dígitos). Por eso primero se identifica qué productos corresponden a la actividad y "
+            "después se suma lo que México exporta e importa de ellos. Ejemplo con la rama **3113**, Elaboración de azúcares, "
+            "chocolates, dulces y similares:\n\n"
+            "1. **De la actividad a sus productos.** La tabla de correlación TIGIE–SCIAN del INEGI dice qué productos de la tarifa "
+            "mexicana (TIGIE) corresponden a cada clase SCIAN. A la 3113 le tocan 36, como los dulces, 1704.90.99.00.\n"
+            "2. **Del producto a su código en Trade Map.** Los primeros 6 dígitos de la TIGIE son el código del producto en Trade "
+            "Map: 1704.90.99.00 se busca como **1704.90**. Los 36 productos de la 3113 quedan en 25 códigos.\n"
+            "3. **Del código a su comercio.** De cada código se toma lo que México exporta al mundo e importa de él.\n"
+            "4. **Suma.** El total de la actividad es la suma de sus códigos.\n\n"
+            "| Clase SCIAN | Código en Trade Map | Exportaciones 2025 (mdd) | Importaciones 2025 (mdd) |\n"
+            "|---|---|--:|--:|\n"
+            "| 311340 | 1704.10 Chicles | 81 | 11 |\n"
+            "| 311340 | 1704.90 Dulces y confitería sin cacao | 1,212 | 213 |\n"
+            "| 311350 | 1806.90 Los demás chocolates y preparaciones con cacao | 467 | 232 |\n"
+            "| | Los otros 22 códigos | 688 | 495 |\n"
+            "| | **Total de la rama 3113** | **2,448** | **951** |\n\n"
+            "**Cuando un código es de varias actividades** (4% de los códigos), su monto se reparte entre ellas y es una "
+            "**estimación**. Por ejemplo, 0704.10 (coliflor y brócoli) incluye el producto fresco, de la 1112, y el cortado, de la "
+            "3119. Trade Map no los separa, así que se usa la proporción que tienen en los datos de Banxico.\n\n"
+            "**Queda fuera** lo que Trade Map publica sin especificar el producto (código 999999): en 2025, 11% de las "
+            "exportaciones y 13% de las importaciones de México.")
+
+
+def seccion_internacional() -> None:
+    titulo_pildora("Comercio internacional")
+    fuente = st.segmented_control("Fuente", list(FUENTES_INTERNACIONAL), default=TRADE_MAP, required=True, key="int_fuente",
+                                  help="Las dos fuentes no dan el mismo monto: cambian el detalle de los productos y lo que "
+                                       "cada una reserva o publica sin especificar. Evita mezclarlas en una comparación.")
+    (nota_cubo if fuente == CUBO else nota_trademap)()
+    rutas = {TRADE_MAP: ubicar(RUTA_TRADEMAP), CUBO: ubicar(RUTA_COMERCIO)}
+    ruta = rutas[fuente]
+    if ruta is None:
+        falta, script = (RUTA_COMERCIO, "comercio_exterior") if fuente == CUBO else (RUTA_TRADEMAP, "trademap")
+        st.info(f"No se encontró `{falta.as_posix()}`. Genera el archivo con `python scripts/{script}.py`.")
+        return
+    # Las opciones son las de las dos fuentes juntas, para que la selección no se pierda al cambiar de fuente
+    d, disponibles = None, set()
+    if rutas[TRADE_MAP] is not None:
+        d = cargar_trademap(str(rutas[TRADE_MAP]), rutas[TRADE_MAP].stat().st_mtime)
+        disponibles |= set(d["rama"])
+    if rutas[CUBO] is not None:
+        disponibles |= set(ramas_cubo(str(rutas[CUBO]), rutas[CUBO].stat().st_mtime))
+    disponibles = sorted(disponibles)
+    ramas = sorted(st.multiselect(
+        "Ramas que quieres sumar", disponibles, default=[r for r in RAMAS_INICIALES if r in disponibles], key="int_ramas",
+        format_func=lambda c: f"{c} — {TITULOS.get(c, c)}", placeholder="Escribe un código o un nombre",
+        help="Este selector es independiente de la actividad SCIAN de la barra lateral. Solo aparecen las ramas que "
+             "producen bienes con comercio."))
+    if not ramas:
+        st.info("Elige al menos una rama.")
+        return
+    if fuente == CUBO:
+        d = internacional_cubo(ramas)
+    anios = sorted(int(a) for a in d["anio"].unique())
+    if not anios:
+        st.info("Esta fuente no tiene comercio para las ramas elegidas.")
+        return
+    if len(anios) > 1:
+        inicio, fin = st.columns([1, 2])[0].select_slider(
+            "Años", anios, value=(min(max(DESDE_INTERNACIONAL, anios[0]), anios[-1]), anios[-1]), key="int_anios")
+    else:
+        inicio = fin = anios[0]
+    rango = list(range(inicio, fin + 1))
+    v = d[d["rama"].isin(ramas) & d["anio"].isin(rango)]
+
+    def por_anio(x: pd.DataFrame) -> pd.DataFrame:
+        return x.pivot_table(index="anio", columns="flujo", values="valor", aggfunc="sum").reindex(
+            index=rango, columns=["exportaciones", "importaciones"]).fillna(0)
+
+    graficas = [grafica_internacional(por_anio(v), fuente, ramas, f"Comercio exterior de {nombres_ramas(ramas)}", "int_total")]
+    if len(ramas) > 1:
+        st.markdown("**Por rama**")
+        for i in range(0, len(ramas), 2):
+            for col, r in zip(st.columns(2), ramas[i:i + 2]):
+                with col:
+                    graficas.append(grafica_internacional(por_anio(v[v["rama"] == r]), fuente, [r], nombres_ramas([r]), f"int_{r}"))
+        if leer_figura is not None:
+            st.button(f"Agregar las {len(graficas)} gráficas a la presentación", key="pres_int_todas", icon=":material/playlist_add:",
+                      on_click=poner_internacional, args=(graficas,))
+
+    if fuente == CUBO:
+        bajos = v[~v["confiable"]].sort_values(["rama", "flujo", "anio"])
+        if len(bajos):
+            lista = "; ".join(f"{r}, {f} de {', '.join(str(a) for a in x['anio'])}" for (r, f), x in bajos.groupby(["rama", "flujo"]))
+            st.warning(f"Montos parciales: {lista}. En esos años, lo que Banxico reserva o no se puede asignar a una sola rama "
+                       f"pesa más de {MAX_INCIERTO:.0%} o no se puede estimar, así que el monto real es mayor.")
+    else:
+        bajos = v[(v["banxico"] >= 2e7) & (v["valor"] < MIN_COBERTURA * v["banxico"])].sort_values(["rama", "flujo", "anio"])
+        if len(bajos):
+            lista = "; ".join(f"{b.rama}, {b.flujo} de {b.anio} ({b.valor / b.banxico:.0%})" for b in bajos.itertuples())
+            st.warning(f"Trade Map trae menos de la mitad de lo que reporta Banxico en: {lista}. Entre paréntesis, qué parte "
+                       "trae. Un salto en esos años puede deberse a la fuente y no al comercio.")
+
+    with st.expander("Tabla de datos", expanded=False):
+        filas = []
+        for nombre, x in [("Total", v)] * (len(ramas) > 1) + [(f"{r} · {TITULOS.get(r, r)}", v[v["rama"] == r]) for r in ramas]:
+            t = por_anio(x) / 1e6
+            t["saldo"] = t["exportaciones"] - t["importaciones"]
+            for f, rotulo in (("exportaciones", "Exportaciones"), ("importaciones", "Importaciones"), ("saldo", "Saldo comercial")):
+                filas.append({"Rama": nombre, "Concepto": rotulo} | {str(a): t.at[a, f] for a in rango})
+        st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch",
+                     column_config={str(a): st.column_config.NumberColumn(format="%,.1f") for a in rango})
+        st.caption("Millones de dólares.")
+    if fuente == CUBO:
+        st.caption("Fuente: Banco de México, Cubo de Información de Comercio Exterior (cifras anuales del valor en dólares, "
+                   "preliminares); INEGI, correlación TIGIE–SCIAN. Son las mismas cifras de la sección «Comercio exterior» de "
+                   "la ficha. No incluye los montos que Banxico reserva ni el año en curso, que está incompleto.")
+        return
+    total = v["valor"].sum()
+    st.caption("Fuente: ITC, Trade Map (México con el mundo, productos a 6 dígitos); INEGI, correlación TIGIE–SCIAN. Las "
+               "subpartidas que comparten varias ramas se reparten según el peso de cada rama en Banxico: es una estimación y "
+               f"representa {v['repartido'].sum() / total if total else 0:.0%} del monto mostrado. No incluye lo que Trade Map "
+               "publica sin especificar el producto (código 999999), así que los montos pueden ser menores que los de Banxico.")
+
+
+# --------------------------------------------------------------------------------------
 # Pestaña «Presentación»: lámina de la actividad elegida (el dibujo está en scripts/lamina.py)
 # --------------------------------------------------------------------------------------
 ANIOS_TMAC_LAMINA = 3
@@ -2181,10 +2447,30 @@ def estados_lamina() -> dict | None:
 
 def anualizar(F: "Fuente", clave: str, como: str) -> pd.Series:
     """Serie anual (índice = año) solo con años completos: suma o promedio de sus meses o trimestres."""
-    s = F.wide[clave].dropna()
+    return anualizar_serie(F.wide[clave], como, {"A": 1, "Q": 4}.get(F.freq, 12))
+
+
+def anualizar_serie(s: pd.Series, como: str, periodos: int = 12) -> pd.Series:
+    s = s.dropna()
     g = s.groupby(s.index.year)
-    completos = g.count() == {"A": 1, "Q": 4}.get(F.freq, 12)
-    return g.agg(como)[completos]
+    return g.agg(como)[g.count() == periodos]
+
+
+def anio_en_curso(s: pd.Series, como: str) -> tuple[int, float, int] | None:
+    """(año, valor, último mes) del año incompleto de una serie mensual. None si no hay o no se puede comparar.
+
+    El promedio de los meses publicados no es comparable con el de un año completo (faltan, p. ej., las ventas de fin de
+    año). Por eso se aplica al último año completo la variación de esos meses frente a los mismos meses de ese año.
+    """
+    s = s.dropna()
+    completos = anualizar_serie(s, como)
+    if s.empty or completos.empty:
+        return None
+    anio, mes = int(s.index.max().year), int(s.index.max().month)
+    act, prev = s[s.index.year == anio], s[(s.index.year == anio - 1) & (s.index.month <= mes)]
+    if completos.index.max() != anio - 1 or len(act) != mes or len(prev) != mes or not prev.sum() > 0:
+        return None
+    return anio, float(completos[anio - 1] * act.sum() / prev.sum()), mes
 
 
 def texto_tmac(s: pd.Series, n: int = ANIOS_TMAC_LAMINA) -> str:
@@ -2350,16 +2636,16 @@ def denue_lamina(codigo: str) -> dict | None:
 
 @st.cache_data(show_spinner=False)
 def cargar_gastos_emec(ruta: str, mtime: float) -> pd.DataFrame:  # noqa: ARG001
-    """Gastos por consumo de bienes y servicios (K000A, índice): promedio anual, solo años completos."""
+    """Gastos por consumo de bienes y servicios (K000A, índice mensual): una columna por actividad."""
     d = pd.read_csv(ruta, dtype=str, usecols=["CODIGO_ACTIVIDAD", "ANIO", "MES", "K000A"])
     d["K000A"] = pd.to_numeric(d["K000A"], errors="coerce")
-    g = d.groupby(["ANIO", "CODIGO_ACTIVIDAD"])["K000A"].agg(["mean", "count"])
-    t = g["mean"].where(g["count"] == 12).unstack()
-    t.index = t.index.astype(int)
-    return t
+    d["Fecha"] = pd.to_datetime(d["ANIO"] + "-" + d["MES"].str.zfill(2) + "-01")
+    return d.pivot(index="Fecha", columns="CODIGO_ACTIVIDAD", values="K000A")
 
 
 BASE_LAMINA = 2018
+# Gráficas anuales que agregan el año en curso, marcado con asterisco (ver anio_en_curso)
+CON_ANIO_EN_CURSO = {"Ingresos y gastos totales", "Personal ocupado total"}
 # (título, [(fuente, nombre de la serie, cómo se anualiza)], nota). Se usa la primera opción que cubra la actividad.
 PRODUCCION_LAMINA = [
     ("Ingresos y gastos totales", [("EMEC · Ingresos por suministro de bienes y servicios",
@@ -2396,30 +2682,34 @@ REMUNERACIONES_LAMINA = [
 def grafica_lamina(codigo: str, opciones: list) -> dict | None:
     """Índices anuales (2018 = 100) del código o, si no se publica, de su nivel superior más cercano."""
     for titulo, fuentes, nota in opciones:
-        series, clave = [], None
+        series, clave, en_curso = [], None, {}
         for nombre, etiqueta, como in fuentes:
             F = obtener(nombre)
             c = F.resolver(codigo)
             # Los agregados propios de cada encuesta (p. ej. «Comercio 43 y 46») no son un nivel SCIAN
             if c is None or not es_codigo(c) or (clave is not None and c != clave):
                 continue
-            s = anualizar(F, c, como)
-            pares = [(etiqueta, s)]
+            pares = [(etiqueta, anualizar(F, c, como), F.wide[c])]
             if nombre.startswith("EMEC · Ingresos"):
                 r = ubicar(RUTA_EMEC_GASTOS)
                 g = cargar_gastos_emec(str(r), r.stat().st_mtime) if r is not None else pd.DataFrame()
                 if c in g.columns:
-                    pares.append(("Gastos por consumo de bienes y servicios", g[c]))
-            for e, x in pares:
+                    pares.append(("Gastos por consumo de bienes y servicios", anualizar_serie(g[c], como), g[c]))
+            for e, x, mensual in pares:
+                parcial = anio_en_curso(mensual, como) if titulo in CON_ANIO_EN_CURSO and F.freq == "M" else None
+                if parcial:
+                    x = pd.concat([x, pd.Series({parcial[0]: parcial[1]})])
                 x = x.loc[BASE_LAMINA:].dropna()
                 if len(x) > 1 and x.index[0] == BASE_LAMINA and x.iloc[0] > 0:
                     series.append({"nombre": e, "valores": {int(a): float(v) for a, v in (x / x.iloc[0] * 100).items()}})
                     clave = c
+                    if parcial:
+                        en_curso[parcial[0]] = parcial[2]
         if series:
             if titulo == "Ingresos y gastos totales" and len(series) == 1:
                 titulo = series[0]["nombre"]
             return {"titulo": titulo, "codigo": clave, "nombre": TITULOS.get(clave, clave), "series": series,
-                    "nota": nota, "unidad": f"{'Índices' if len(series) > 1 else 'Índice'}, {BASE_LAMINA}=100"}
+                    "nota": nota, "en_curso": en_curso, "unidad": f"{'Índices' if len(series) > 1 else 'Índice'}, {BASE_LAMINA}=100"}
     return None
 
 
@@ -2433,9 +2723,11 @@ def registrar_anuales(codigo: str) -> None:
         series = [{"nombre": s["nombre"], "valores": [s["valores"].get(a) for a in anios], "barra": False,
                    "color": PALETA[i], "ancho": 2.5, "guiones": False, "marcas": True} for i, s in enumerate(g["series"])]
         nota = g["nota"] if g["nota"].startswith("INEGI") else f"INEGI, {g['nota']}"
+        aviso = "".join(f" * {a}: índice de {a - 1} por la variación ene-{MESES_ES[m]} de {a} frente a los "
+                        f"mismos meses de {a - 1}; cifras preliminares." for a, m in g["en_curso"].items())
         registrar(f"Anual · {g['titulo']}", f"{g['titulo']}: {g['unidad'][0].lower()}{g['unidad'][1:]}. "
-                  f"{g['codigo']} · {g['nombre']}", f"{nota}.",
-                  spec={"tipo": "xy", "x": [str(a) for a in anios], "series": series, "referencia": 100.0,
+                  f"{g['codigo']} · {g['nombre']}", f"{nota}.{aviso}",
+                  spec={"tipo": "xy", "x": [f"{a}*" if a in g["en_curso"] else str(a) for a in anios], "series": series, "referencia": 100.0,
                         "titulo_eje": g["unidad"], "final": True})
 
 
@@ -2519,9 +2811,11 @@ def selector_graficas(codigo: str) -> None:
     st.session_state["pres_vistas"] = {"codigo": codigo, "graficas": vistas}
 
     if lista:
-        n_act = len({g["codigo"] for g in lista})
-        st.caption(f"{len(lista)} gráfica{'s' * (len(lista) > 1)} de {n_act} actividad{'es' * (n_act > 1)} en la "
-                   "presentación. Ordénalas y descárgalas en la pestaña «Presentación».")
+        n_act = len({g["codigo"] for g in lista} - set(FUENTES_INTERNACIONAL))
+        n_int = sum(g["codigo"] in FUENTES_INTERNACIONAL for g in lista)
+        detalle = [f"{len(lista) - n_int} de {n_act} actividad{'es' * (n_act > 1)}"] * (n_act > 0) + \
+                  [f"{n_int} de comercio internacional"] * (n_int > 0)
+        st.caption(f"Gráficas en la presentación: {' y '.join(detalle)}. Ordénalas y descárgalas en la pestaña «Presentación».")
         st.button("Quitar todas", key="pres_vaciar", icon=":material/delete:", on_click=quitar_grafica)
 
 
@@ -2564,7 +2858,8 @@ def seccion_presentacion(codigo: str) -> None:
     if lista:
         lista_graficas(lista)
     else:
-        st.caption("Para agregar más gráficas, elígelas en el apartado «Presentación» de la barra lateral.")
+        st.caption("Para agregar más gráficas, elígelas en el apartado «Presentación» de la barra lateral o "
+                   "agrégalas desde la pestaña «Comercio internacional».")
     # st.iframe y no st.html: st.html elimina los SVG (mapa y dona). Todo texto de datos va escapado en lamina.py
     cuerpo = CSS_LAMINA + (html_lamina(resumen) if resumen else "")
     if lista:
@@ -2733,7 +3028,7 @@ DIAG.append({"Fuente": "Comercio exterior (Banxico)", "Disponible": disp_comerci
              "Último periodo": str(max(a for a in datos_comercio()[1]["anio"].unique() if a not in PARCIAL))
              if anc_comercio else "—"})
 
-tab_ficha, tab_presentacion = st.tabs(["Ficha completa", "Presentación"])
+tab_ficha, tab_internacional, tab_presentacion = st.tabs(["Ficha completa", "Comercio internacional", "Presentación"])
 
 with tab_ficha:
     # Resumen de cobertura: qué fuente aporta dato, a qué nivel, y cuáles no tienen
@@ -2820,6 +3115,12 @@ if leer_figura is not None:
             selector_graficas(CODIGO)
         except Exception as e:  # noqa: BLE001
             st.error(f"No se pudieron listar las gráficas: {e}")
+
+with tab_internacional:
+    try:
+        seccion_internacional()
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo mostrar el comercio internacional: {e}")
 
 with tab_presentacion:
     try:

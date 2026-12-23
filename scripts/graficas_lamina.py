@@ -4,7 +4,8 @@ Láminas con las gráficas elegidas en la barra lateral («Presentación») de v
 leer_figura() pasa una figura de Plotly de la ficha a un diccionario ligero, y laminas_graficas() lo dibuja en
 cualquiera de los lienzos de descargas_lamina.py. En PowerPoint las barras, líneas y donas son gráficas nativas
 (se pueden editar); en el PDF y en la vista previa se dibujan con trazos.
-Tipos: "barras" (una serie), "xy" (barras apiladas y/o líneas), "dona", "mapa" e "ied" (medias donas).
+Tipos: "barras" (una serie), "xy" (barras apiladas y/o líneas), "balanza" (exportaciones, importaciones y saldo de
+«Comercio internacional»), "dona", "mapa" e "ied" (medias donas).
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ import re
 
 import pandas as pd
 from pptx.chart.data import CategoryChartData
-from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE, XL_TICK_LABEL_POSITION
+from pptx.enum.chart import (XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE, XL_TICK_LABEL_POSITION,
+                             XL_TICK_MARK)
 from pptx.enum.dml import MSO_LINE
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
@@ -304,6 +306,46 @@ def _xy_trazos(L, x, y, w, h, g):
         _texto1(L, px(i) - 20, yb + 9, 40, g["x"][i], TAM, alinear="centro")
 
 
+def _limites_balanza(g) -> tuple[float, float]:
+    amplitud = (max(g["exportaciones"]) + max(g["importaciones"])) or 1
+    return -max(g["importaciones"]) - amplitud * 0.08, max(g["exportaciones"]) + amplitud * 0.08
+
+
+def _balanza_trazos(L, x, y, w, h, g):
+    """Mismo dibujo que fig_internacional() de v_prueba.py."""
+    col, n = g["colores"], len(g["x"])
+    v0, v1 = _limites_balanza(g)
+    yb, esp = y + h - 38, w / n
+    px = lambda i: x + esp * (i + 0.5)  # noqa: E731
+    py = lambda v: yb - (yb - y) * (v - v0) / (v1 - v0)  # noqa: E731
+    for f, signo, tinta in (("exportaciones", 1, "#FFFFFF"), ("importaciones", -1, TEXTO)):
+        for i, (v, t, cabe) in enumerate(zip(g[f], g["textos"][f], g["cabe"][f])):
+            if v:
+                L.rect(px(i) - esp * 0.31, py(max(signo * v, 0)), esp * 0.62, abs(py(v) - py(0)), col[f])
+            _texto1(L, px(i) - esp / 2, py(signo * v) + signo * (9 if cabe else -8), esp, t, 10, tinta if cabe else TEXTO, "centro")
+    _linea(L, x, py(0), x + w, py(0))
+    for i in range(n + 1):
+        _linea(L, x + esp * i, py(0) - 3, x + esp * i, py(0) + 3)
+    if n > 1:
+        L.trazo([[(px(i), py(v)) for i, v in enumerate(g["saldo"])]], linea=col["saldo"], grosor=1.6, cerrado=False)
+    for i, (v, t, lado, claro) in enumerate(zip(g["saldo"], g["textos"]["saldo"], g["lado"], g["claro"])):
+        L.circulo(px(i), py(v), 3, col["saldo"])
+        _texto1(L, px(i) - esp / 2, py(v) - lado * 10, esp, t, 10, "#FFFFFF" if claro else TEXTO, "centro")
+    for i, a in enumerate(g["x"]):
+        _texto1(L, px(i) - esp / 2, yb + 9, esp, a, 10, alinear="centro")
+    nombres = [("exportaciones", "Exportaciones"), ("importaciones", "Importaciones"), ("saldo", "Saldo comercial")]
+    anchos = [18 + _ancho(t, False, False, TAM) + 16 for _, t in nombres]
+    xi, cy = x + (w - sum(anchos)) / 2, y + h - 8
+    for (f, t), a in zip(nombres, anchos):
+        if f == "saldo":
+            _linea(L, xi, cy, xi + 14, cy, col[f], 1.6)
+            L.circulo(xi + 7, cy, 2.6, col[f])
+        else:
+            L.rect(xi, cy - 4, 14, 8, col[f])
+        _texto1(L, xi + 18, cy, a, t, TAM)
+        xi += a
+
+
 def _dona_trazos(L, x, y, d, g):
     total, a0 = sum(g["valores"]), -90.0
     for v, c in zip(g["valores"], g["colores"]):
@@ -463,6 +505,51 @@ def _xy_pptx(L, x, y, w, h, g):
             r.text = f"{s['valores'][ult[-1]]:.0f}"
             _letra(r.font, 10)
             r.font.bold, r.font.color.rgb = True, color
+    return ch
+
+
+def _rotulo_punto(dlbls, i: int, pos: str, color: str) -> None:
+    """Posición y color propios para el rótulo del punto i; el valor sigue ligado a los datos de la gráfica."""
+    ns = 'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"'
+    d = parse_xml(f'<c:dLbl {ns}><c:idx val="{i}"/></c:dLbl>')
+    d.append(copy.deepcopy(dlbls.find(qn("c:numFmt"))))
+    letra = copy.deepcopy(dlbls.find(qn("c:txPr")))
+    for tinta in letra.iter(qn("a:srgbClr")):
+        tinta.set("val", color.lstrip("#"))
+    d.append(letra)
+    for tag, val in (("dLblPos", pos), ("showLegendKey", 0), ("showVal", 1), ("showCatName", 0), ("showSerName", 0),
+                     ("showPercent", 0), ("showBubbleSize", 0)):
+        d.append(parse_xml(f'<c:{tag} {ns} val="{val}"/>'))
+    dlbls.insert(len(dlbls.findall(qn("c:dLbl"))), d)
+
+
+def _balanza_pptx(L, x, y, w, h, g):
+    serie = lambda f, nombre, signo, barra: {  # noqa: E731
+        "nombre": nombre, "valores": [signo * v for v in g[f]], "barra": barra, "textos": g["textos"][f],
+        "color": g["colores"][f], "ancho": None if barra else 2.5, "guiones": False, "marcas": not barra}
+    ch = _xy_pptx(L, x, y, w, h, {
+        "x": g["x"], "referencia": None, "cero": True, "titulo_eje": "", "final": False,
+        "series": [serie("exportaciones", "Exportaciones", 1, True), serie("importaciones", "Importaciones", -1, True),
+                   serie("saldo", "Saldo comercial", 1, False)]})
+    ch.value_axis.minimum_scale, ch.value_axis.maximum_scale = _limites_balanza(g)
+    ch.value_axis.visible = False
+    ch.category_axis.major_tick_mark = XL_TICK_MARK.CROSS
+    ch.plots[0].gap_width = 60
+    decimales = "0" + ("." + "0" * g["dec"] if g["dec"] else "")
+    nativas = [s for p in ch.plots for s in p.series]
+    for f, s in zip(("exportaciones", "importaciones", "saldo"), nativas):
+        et = s.data_labels
+        et.number_format = f"#,##{decimales}" + (f";#,##{decimales}" if f != "saldo" else "")
+        _letra(et.font, 10)
+        for el in et._element.findall(qn("c:dLbl")) + et._element.findall(qn("c:spPr")):
+            et._element.remove(el)
+        if f == "saldo":
+            s.marker.size = 7
+            for i, (lado, claro) in enumerate(zip(g["lado"], g["claro"])):
+                _rotulo_punto(et._element, i, "t" if lado > 0 else "b", "#FFFFFF" if claro else TEXTO)
+            continue
+        for i, cabe in enumerate(g["cabe"][f]):
+            _rotulo_punto(et._element, i, "inEnd" if cabe else "outEnd", "#FFFFFF" if cabe and f == "exportaciones" else TEXTO)
 
 
 def _dona_pptx(L, x, y, d, g):
@@ -588,6 +675,8 @@ def _grafica(L, x, y, w, h, g, estados):
         (_barras_pptx if nativo else _barras_trazos)(L, x, y, w, h, g)
     elif g["tipo"] == "xy":
         (_xy_pptx if nativo else _xy_trazos)(L, x, y, w, h, g)
+    elif g["tipo"] == "balanza":
+        (_balanza_pptx if nativo else _balanza_trazos)(L, x, y, w, h, g)
     elif g["tipo"] == "dona":
         _dona(L, x, y, w, h, g)
     elif g["tipo"] == "mapa":
