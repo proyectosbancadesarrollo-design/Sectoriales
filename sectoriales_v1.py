@@ -16,8 +16,13 @@ Archivos (en `data/intermediate/`) y en qué sección se usan:
     emim_ivfp.csv         Manufactura · EMIM · Índice de volumen físico (hasta clase)
     emec_po.xlsx          Comercio · EMEC · Personal ocupado (índice, hasta rama)
     emec_ipsbs.xlsx       Comercio · EMEC · Ingresos (índice, hasta rama)
+    emec_remuneraciones.xlsx  Comercio · EMEC · Remuneraciones totales (índice, hasta rama)
+                          (lo genera `python scripts/emec_remuneraciones.py` desde emec_ingresos.csv)
     ems_po.xlsx           Servicios · EMS · Personal ocupado (índice, hasta rama)
     ems_ipsbs.xlsx        Servicios · EMS · Ingresos (índice, hasta rama)
+    ems_gastos.xlsx       Servicios · EMS · Gastos por consumo de bienes y servicios (índice, hasta rama)
+    ems_remuneraciones.xlsx  Servicios · EMS · Remuneraciones totales (índice, hasta rama)
+                          (los genera `python scripts/ems_gastos_remuneraciones.py` desde la API del INEGI)
     enec_vac.xlsx         Construcción · ENEC · Valor de la producción por tipo de obra
     dic_construccion.xlsx Diccionario SCIAN (sector 23) → tipo(s) de obra de la ENEC
     denue.csv             Establecimientos (DENUE) por clase, entidad y tamaño
@@ -27,6 +32,8 @@ Archivos (en `data/intermediate/`) y en qué sección se usan:
                           (lo genera `python scripts/censos_ue.py` desde raw/censos/CensosEconomicos.xlsx)
     ied.csv               Inversión Extranjera Directa por sector, subsector y rama (SE · RNIE, trimestral)
                           (lo genera `python scripts/ied.py` desde raw/2026_3T_Flujos_EF_OR_11A.xlsx)
+    comercio_exterior.csv Exportaciones e importaciones anuales por producto TIGIE con su clase SCIAN (Banxico)
+                          (lo genera `python scripts/comercio_exterior.py` desde raw/banxico_comercio)
     censos_ingresos.csv   Censos Económicos 2024 · Ingresos nacionales por código (pestaña «Presentación»)
                           (lo genera `python scripts/censos_ingresos.py` desde raw/censos/tr_ce_*_2024.csv)
     emec_ingresos.csv     EMEC · todos los índices por rama; de aquí salen los gastos (pestaña «Presentación»)
@@ -58,16 +65,18 @@ import streamlit as st
 
 from scripts.censos_ue import cargar_base as cargar_base_censos
 from scripts.censos_ue import por_entidad as por_entidad_censos
+from scripts.comercio_exterior import CAMBIOS_TARIFA, PARCIAL
 from scripts.ied import TOTAL as TOTAL_IED
 from scripts.ied import acumulados as acumulados_ied
 from scripts.ied import monto_periodo as monto_periodo_ied
 from scripts.ied import periodo_valido as periodo_valido_ied
-from scripts.lamina import html_presentacion, proyectar_estados, svg_mapa
+from scripts.lamina import CSS as CSS_LAMINA
+from scripts.lamina import html_lamina, proyectar_estados, svg_mapa
 
 try:  # solo para descargar la presentación: si faltan python-pptx o reportlab, el tablero funciona sin esos botones
-    from scripts.descargas_lamina import presentacion_pdf, presentacion_pptx
+    from scripts.graficas_lamina import html_graficas, leer_figura, presentacion_pdf, presentacion_pptx
 except ImportError:
-    presentacion_pdf = presentacion_pptx = None
+    html_graficas = leer_figura = presentacion_pdf = presentacion_pptx = None
 
 st.set_page_config(page_title="Ficha sectorial SCIAN", page_icon="📊", layout="wide",
                    initial_sidebar_state="expanded")
@@ -97,6 +106,7 @@ RUTA_DENUE = CARPETA / "denue.csv"
 RUTA_DENUE_RAZONES = CARPETA / "denue_razones.csv"  # lo genera `python scripts/denue_razones.py`
 RUTA_CENSOS_PO = CARPETA / "censos_ue_po.csv"
 RUTA_IED = CARPETA / "ied.csv"  # lo genera `python scripts/ied.py`
+RUTA_COMERCIO = CARPETA / "comercio_exterior.csv"  # lo genera `python scripts/comercio_exterior.py`
 RUTA_EMEC_GASTOS = CARPETA / "emec_ingresos.csv"  # columna K000A = gastos por consumo de bienes y servicios
 RUTA_CENSOS_INGRESOS = CARPETA / "censos_ingresos.csv"  # lo genera `python scripts/censos_ingresos.py`
 
@@ -128,11 +138,20 @@ FUENTES = {
     "EMEC · Ingresos por suministro de bienes y servicios": dict(
         tipo="scian", archivo="emec_ipsbs.xlsx", freq="M", aditivo=False, raiz="COMERCIO",
         restringir=True, titulo_raiz="Comercio (43 y 46)", unidades="Índice"),
+    "EMEC · Remuneraciones totales": dict(
+        tipo="scian", archivo="emec_remuneraciones.xlsx", freq="M", aditivo=False, raiz="COMERCIO",
+        restringir=True, titulo_raiz="Comercio (43 y 46)", unidades="Índice"),
     "EMS · Personal ocupado": dict(
         tipo="scian", archivo="ems_po.xlsx", freq="M", aditivo=False, raiz="SERVICIOS",
         restringir=True, titulo_raiz="Servicios privados no financieros", unidades="Índice"),
     "EMS · Ingresos por suministro de bienes y servicios": dict(
         tipo="scian", archivo="ems_ipsbs.xlsx", freq="M", aditivo=False, raiz="SERVICIOS",
+        restringir=True, titulo_raiz="Servicios privados no financieros", unidades="Índice"),
+    "EMS · Gastos por consumo de bienes y servicios": dict(
+        tipo="scian", archivo="ems_gastos.xlsx", freq="M", aditivo=False, raiz="SERVICIOS",
+        restringir=True, titulo_raiz="Servicios privados no financieros", unidades="Índice"),
+    "EMS · Remuneraciones totales": dict(
+        tipo="scian", archivo="ems_remuneraciones.xlsx", freq="M", aditivo=False, raiz="SERVICIOS",
         restringir=True, titulo_raiz="Servicios privados no financieros", unidades="Índice"),
     "ENEC · Valor de la producción de obras": dict(
         tipo="enec", archivo="enec_vac.xlsx", freq="M", aditivo=True, raiz="23",
@@ -146,9 +165,11 @@ SECCIONES = [
     ("Manufactura · Encuesta Mensual de la Industria Manufacturera (EMIM)",
      ["EMIM · Valor de producción", "EMIM · Índice de volumen físico", "EMIM · Personal ocupado"]),
     ("Comercio · Encuesta Mensual sobre Empresas Comerciales (EMEC)",
-     ["EMEC · Ingresos por suministro de bienes y servicios", "EMEC · Personal ocupado"]),
+     ["EMEC · Ingresos por suministro de bienes y servicios", "EMEC · Personal ocupado",
+      "EMEC · Remuneraciones totales"]),
     ("Servicios · Encuesta Mensual de Servicios (EMS)",
-     ["EMS · Ingresos por suministro de bienes y servicios", "EMS · Personal ocupado"]),
+     ["EMS · Ingresos por suministro de bienes y servicios", "EMS · Gastos por consumo de bienes y servicios",
+      "EMS · Personal ocupado", "EMS · Remuneraciones totales"]),
     ("Construcción · Encuesta Nacional de Empresas Constructoras (ENEC)",
      ["ENEC · Valor de la producción de obras"]),
 ]
@@ -701,24 +722,29 @@ def titulo_pildora(texto: str, tamano: str = "1.4rem", padding: str = "6px 20px"
         unsafe_allow_html=True,
     )
 
+def tmac(v_ini: float, v_fin: float, n: int) -> float:
+    """Tasa media anual de crecimiento compuesta, en %: (V_f / V_i)^(1/n) − 1. NaN si falta un valor o no es positivo."""
+    return ((v_fin / v_ini) ** (1 / n) - 1) * 100 if v_ini > 0 and v_fin > 0 else np.nan
+
+
 def tarjeta_tmac(F: "Fuente", serie: pd.Series, fref: pd.Timestamp, ref_lbl: str, key: str) -> None:
-    """TMAC = promedio simple de las n tasas de crecimiento anual del mismo trimestre o mes (o año) que el
-    periodo de referencia: (1/n) · Σ (V_t / V_{t−1 año} − 1). Requiere dato válido en los n + 1 periodos."""
+    """TMAC compuesta entre el periodo de referencia y el mismo trimestre o mes (o año) de n años antes."""
     s = serie.dropna()
     anios_disp = max(1, (fref.year - s.index.min().year) - (fref.month < s.index.min().month))
     t_in, t_met, _ = st.columns([1, 1, 3])
     n = int(t_in.number_input("Años para la TMAC", min_value=1, max_value=anios_disp,
                               value=min(5, anios_disp), step=1, key=f"tmac_{key}"))
-    fechas = [fref - pd.DateOffset(years=a) for a in range(n, -1, -1)]
+    fechas = [fref - pd.DateOffset(years=n), fref]
     valores = serie.reindex(fechas)
     etq = "TMAC (Tasa media anual de crecimiento)"
     faltan = [F.etiqueta_periodo(f) for f, v in zip(fechas, valores) if not v > 0]
     if not faltan:
-        tasas = (valores / valores.shift(1) - 1).iloc[1:] * 100
-        t_met.metric(etq, pct(tasas.mean(), 2),
-                     help="Promedio simple de las tasas de crecimiento anual: "
-                          + "; ".join(f"{F.etiqueta_periodo(f)}: {pct(v, 2)}" for f, v in tasas.items()))
-        t_met.caption(f"Promedio de {n} tasa(s) anual(es), {F.etiqueta_periodo(fechas[0])} → {ref_lbl}")
+        v_ini, v_fin = valores
+        ini_lbl = F.etiqueta_periodo(fechas[0])
+        t_met.metric(etq, pct(tmac(v_ini, v_fin, n), 2),
+                     help=f"Tasa compuesta: (valor final / valor inicial)^(1/n) − 1, con n = {n}. "
+                          f"Valor inicial ({ini_lbl}): {fmt(v_ini, 2)}; valor final ({ref_lbl}): {fmt(v_fin, 2)}.")
+        t_met.caption(f"Tasa compuesta de {n} año{'s' * (n > 1)}, {ini_lbl} → {ref_lbl}")
     else:
         t_met.metric(etq, "N/D")
         t_met.caption(f"Sin dato válido (>0) en {', '.join(faltan)}.")
@@ -806,6 +832,42 @@ def grafica_indice_anual(F: "Fuente", clave: str, codigo: str, fref: pd.Timestam
                       legend=dict(x=0.01, y=0.99, xanchor="left", yanchor="top", bgcolor="rgba(255,255,255,0.8)"),
                       xaxis=dict(dtick=1, title=None), yaxis=dict(title=f"Índice ({base} = 100)"))
     st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"idx_{key}")
+    if fig.data:
+        corta, fuente = FUENTE_LAMINA[F.nombre]
+        registrar(f"{corta} · Índice anual", f"{F.nombre}: índice, {base} = 100. {F.etq(clave)}",
+                  fuente + (f" {FUENTE_LAMINA['PIB trimestral (precios constantes)'][1]}" if ver_pib else ""), fig)
+
+
+# --------------------------------------------------------------------------------------
+# Gráficas disponibles para la presentación: cada sección de la ficha registra las suyas al dibujarlas, así que en
+# la barra lateral solo se ofrecen las que existen para el código elegido, tal como se ven en ese momento
+# --------------------------------------------------------------------------------------
+CATALOGO: dict[str, dict] = {}  # {nombre en la barra: datos}; se vacía en cada recarga
+
+# Fuente de la ficha → (nombre corto para la barra, fuente al pie de la lámina)
+FUENTE_LAMINA = {
+    "PIB trimestral (precios constantes)": ("PIB", "INEGI, Producto Interno Bruto trimestral, precios constantes."),
+    "Puestos de trabajo ocupados remunerados": (
+        "Puestos", "INEGI, Sistema de Cuentas Nacionales, puestos de trabajo; el último año es preliminar."),
+    "EMIM · Valor de producción": ("EMIM valor", "INEGI, EMIM, valor de producción a precios corrientes."),
+    "EMIM · Índice de volumen físico": ("EMIM volumen", "INEGI, EMIM, índice de volumen físico."),
+    "EMIM · Personal ocupado": ("EMIM personal", "INEGI, EMIM, personal ocupado."),
+    "EMEC · Ingresos por suministro de bienes y servicios": ("EMEC ingresos", "INEGI, EMEC, índice de ingresos."),
+    "EMEC · Personal ocupado": ("EMEC personal", "INEGI, EMEC, índice de personal ocupado."),
+    "EMEC · Remuneraciones totales": ("EMEC remuneraciones", "INEGI, EMEC, índice de remuneraciones totales."),
+    "EMS · Ingresos por suministro de bienes y servicios": ("EMS ingresos", "INEGI, EMS, índice de ingresos."),
+    "EMS · Gastos por consumo de bienes y servicios": ("EMS gastos", "INEGI, EMS, índice de gastos en términos reales."),
+    "EMS · Personal ocupado": ("EMS personal", "INEGI, EMS, índice de personal ocupado."),
+    "EMS · Remuneraciones totales": (
+        "EMS remuneraciones", "INEGI, EMS, índice de remuneraciones totales en términos reales."),
+    "ENEC · Valor de la producción de obras": (
+        "ENEC", "INEGI, ENEC, valor de la producción según los tipos de obra asignados a la actividad."),
+}
+
+
+def registrar(nombre: str, titulo: str, fuente: str, fig=None, spec: dict | None = None, **lectura) -> None:
+    """Ofrece una gráfica para la presentación. `lectura` son los argumentos de leer_figura."""
+    CATALOGO[nombre] = {"titulo": titulo, "fuente": fuente, "fig": fig, "spec": spec, "lectura": lectura}
 
 
 # --------------------------------------------------------------------------------------
@@ -897,6 +959,7 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
     nombres_tabs = (["Composición y contribución", "Contribuciones en el tiempo"] if F.aditivo and directos else [])
     nombres_tabs += ["Series", "Tabla"] + (["Árbol"] if arbol_sel else [])
     tabs = dict(zip(nombres_tabs, st.tabs(nombres_tabs)))
+    corta, fuente_lam = FUENTE_LAMINA[nombre]
 
     # Composición y contribución
     color = {}
@@ -918,25 +981,29 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
             with col_a:
                 st.markdown(f"**Composición en {ref_lbl}**")
                 comp = pd.DataFrame({"part": part, "cambio": part - part_prev}).sort_values("part")
-                st.plotly_chart(fig_barras_h(
+                fig = fig_barras_h(
                     [corto(F.etq(c), 45) for c in comp.index], comp["part"],
                     [color.get(c, GRIS_RESTO) for c in comp.index],
                     [f"{v:.1f} %" for v in comp["part"]],
                     "%{customdata[1]}<br>%{x:.2f} % del agregado<br>Cambio anual: %{customdata[0]:+.2f} pp<extra></extra>",
                     np.c_[comp["cambio"].values, [F.etq(c) for c in comp.index]],
-                    "% del agregado", [0, np.nanmax([comp["part"].max(), 1]) * 1.18]),
-                    width="stretch", key=f"comp_{key}")
+                    "% del agregado", [0, np.nanmax([comp["part"].max(), 1]) * 1.18])
+                st.plotly_chart(fig, width="stretch", key=f"comp_{key}")
+                registrar(f"{corta} · Composición", f"{nombre}: composición en {ref_lbl}. {F.etq(clave)}", fuente_lam, fig)
                 st.caption(f"Discrepancia (100 − suma de componentes): {100 - part.sum():+.2f} pp.")
             with col_b:
                 st.markdown(f"**Contribución al crecimiento anual en {ref_lbl}**")
                 cr = contrib_ref.sort_values()
                 lim = np.nanmax(np.abs(cr.values)) * 1.3 if cr.notna().any() else 1
-                st.plotly_chart(fig_barras_h(
+                fig = fig_barras_h(
                     [corto(F.etq(c), 45) for c in cr.index], cr.values,
                     [color.get(c, GRIS_RESTO) for c in cr.index], [f"{v:+.2f}" for v in cr.values],
                     "%{customdata}<br>%{x:+.2f} pp<extra></extra>", [F.etq(c) for c in cr.index],
-                    "Puntos porcentuales", [-lim, lim], cero=True),
-                    width="stretch", key=f"contrib_{key}")
+                    "Puntos porcentuales", [-lim, lim], cero=True)
+                st.plotly_chart(fig, width="stretch", key=f"contrib_{key}")
+                if cr.notna().any():
+                    registrar(f"{corta} · Contribución", f"{nombre}: contribución al crecimiento anual en {ref_lbl} "
+                              f"({fmt(crec_all.get(fref), 2)}\u00a0%). {F.etq(clave)}", fuente_lam, fig)
                 st.caption(f"Variación anual: **{fmt(crec_all.get(fref), 2)} %**; suma de contribuciones: "
                            f"{fmt(contrib_ref.sum(), 2)} pp. Contribución = (Xᵢ,t − Xᵢ,t−{F.rezago}) / "
                            f"Agregadoₜ₋{F.rezago} × 100.")
@@ -972,6 +1039,8 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
                                   xaxis=dict(type="category", showgrid=False),
                                   yaxis=dict(title="Puntos porcentuales", gridcolor="#ececec", zeroline=False))
                 st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"contrib_t_{key}", config=CONFIG_ES)
+                registrar(f"{corta} · Contribuciones en el tiempo",
+                          f"{nombre}: contribuciones al crecimiento anual, {x[0]} – {x[-1]}. {F.etq(clave)}", fuente_lam, fig)
 
     # Series
     with tabs["Series"]:
@@ -1036,6 +1105,9 @@ def seccion_fuente(nombre: str, codigo: str, key: str) -> None:
                           xaxis=dict(showgrid=False, hoverformat={"A": "%Y", "Q": "%Y/T%q"}.get(F.freq, "%b %Y")),
                           yaxis=dict(title=eje_y, gridcolor="#ececec", zeroline=False))
         st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"series_{key}", config=CONFIG_ES)
+        if datos.notna().any().any():
+            modo_txt = "" if MODO == "Niveles" else f", {MODO[0].lower()}{MODO[1:]}"
+            registrar(f"{corta} · Series", f"{nombre}{modo_txt}. {F.etq(clave)}", fuente_lam, fig, etq_x=F.etiqueta_periodo)
 
     # Tabla
     with tabs["Tabla"]:
@@ -1175,6 +1247,8 @@ def mapa_entidades(sub: pd.DataFrame, codigo: str, key: str) -> None:
             fig.update_geos(fitbounds="locations", visible=False)
             fig.update_layout(height=550, margin=dict(l=0, r=0, t=0, b=0), dragmode=False)
             st.plotly_chart(fig, width="stretch", key=f"den_mapa_{key}", config={"displayModeBar": False})
+            registrar("DENUE · Mapa por entidad", f"Establecimientos de {etq_tam} por entidad federativa. "
+                      f"{codigo} {TITULOS.get(codigo, codigo)}", "INEGI, DENUE.", fig, nombres=dict(zip(t["geo"], t["Entidad"])))
             st.caption(f"Establecimientos de {etq_tam} en {codigo} · {TITULOS.get(codigo, codigo)} "
                        "(suma de todas sus clases SCIAN). Fuente: DENUE, INEGI.")
 
@@ -1270,6 +1344,8 @@ def razones_sociales(anc: str, cve: str | None, entidad: str, key: str) -> None:
                       xaxis=dict(title=f"Establecimientos de {corte}", range=[0, tb["establecimientos"].max() * 1.15]),
                       yaxis=dict(automargin=True))
     st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"den_rs_{key}")
+    registrar("DENUE · Razones sociales", f"Razones sociales con más establecimientos de {corte}, {entidad}. "
+              + ("Toda la economía" if codigo is None else f"{anc} {TITULOS.get(anc, anc)}"), "INEGI, DENUE.", fig)
     tabla = t.rename(columns={"raz_social": "Razón social", "establecimientos": "Establecimientos",
                               "estados": "Número de estados"})
     st.dataframe(tabla, hide_index=True, width="stretch", height=min(560, 38 + 35 * len(tabla)),
@@ -1344,6 +1420,8 @@ def seccion_denue(codigo: str, key: str) -> None:
                           xaxis=dict(title="Personal ocupado", type="category"),
                           yaxis=dict(title="Establecimientos", gridcolor="#ececec"))
         st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"den_tam_{key}")
+        registrar("DENUE · Por tamaño", f"Establecimientos por personal ocupado, {entidad}. {anc} {TITULOS.get(anc, anc)}",
+                  "INEGI, DENUE.", fig)
         faltan = [t for t in TAMANOS if t not in set(d_all["tamano"])]
         if faltan:
             st.caption("El archivo no incluye los estratos: " + ", ".join(faltan) + ".")
@@ -1355,13 +1433,15 @@ def seccion_denue(codigo: str, key: str) -> None:
             part = por_h / total * 100
             orden_c = part.sort_values(ascending=False).index.tolist()
             col_h = {c: PALETA[j] if j < MAX_SERIES - 1 else GRIS_RESTO for j, c in enumerate(orden_c)}
-            st.plotly_chart(fig_barras_h(
+            fig = fig_barras_h(
                 [corto(f"{h} · {TITULOS.get(h, h)}", 45) for h in part.index], part.values,
                 [col_h[h] for h in part.index], [f"{v:.1f} %" for v in part.values],
                 "%{customdata[1]}<br>%{x:.2f} % · %{customdata[0]:,.0f} establecimientos<extra></extra>",
                 np.c_[por_h.values, [f"{h} · {TITULOS.get(h, h)}" for h in part.index]],
-                "% de los establecimientos", [0, max(part.max(), 1) * 1.18]),
-                width="stretch", key=f"den_comp_{key}")
+                "% de los establecimientos", [0, max(part.max(), 1) * 1.18])
+            st.plotly_chart(fig, width="stretch", key=f"den_comp_{key}")
+            registrar("DENUE · Por componente", f"Establecimientos por componente, {entidad}. {anc} {TITULOS.get(anc, anc)}",
+                      "INEGI, DENUE.", fig)
 
     with tabs["Por entidad"]:
         # Siempre a nivel nacional (las 32 entidades), aunque arriba se haya elegido una entidad
@@ -1538,8 +1618,10 @@ def seccion_censos(codigo: str, key: str) -> None:
     c_dona, c_txt = st.columns([2, 3], vertical_alignment="center")
     ue_nac_cod = nac_cod["UE"]
     with c_dona:
-        st.plotly_chart(fig_dona_ue_censos(ue_nac_cod, anc), width="stretch", key=f"censos_dona_{key}",
-                        config={"displayModeBar": False})
+        fig = fig_dona_ue_censos(ue_nac_cod, anc)
+        st.plotly_chart(fig, width="stretch", key=f"censos_dona_{key}", config={"displayModeBar": False})
+        registrar("Censos · Unidades económicas", f"Unidades económicas y participación. {anc} {TITULOS.get(anc, anc)}",
+                  "INEGI, Censos Económicos 2024.", fig)
     with c_txt:
         vinetas = vinetas_participacion_ue(ue_nac_cod, anc)
         if vinetas:
@@ -1591,6 +1673,10 @@ def seccion_censos(codigo: str, key: str) -> None:
         fig.update_geos(fitbounds="locations", visible=False)
         fig.update_layout(height=550, margin=dict(l=0, r=0, t=0, b=0), dragmode=False)
         st.plotly_chart(fig, width="stretch", key=f"censos_mapa_{key}", config={"displayModeBar": False})
+        registrar("Censos · Mapa por entidad", f"{etq_ind} por entidad federativa. {anc} {TITULOS.get(anc, anc)}",
+                  "INEGI, Censos Económicos 2024." + ("" if ind == "UE" or not n_est else
+                                                      f" Personal ocupado estimado en {n_est} entidades donde INEGI no lo publica."),
+                  fig, nombres=dict(zip(t["geo"], t["Entidad"])))
     st.caption(f"{etq_ind} en {anc} · {TITULOS.get(anc, anc)} por entidad federativa. Fuente: Censos "
                "Económicos 2024, INEGI. Donde INEGI no publica el personal ocupado se estima UE × personal "
                "ocupado medio (PO/UE) del nivel superior más cercano con dato en la misma entidad y, si hay "
@@ -1704,6 +1790,16 @@ def selector_periodo_ied(df: pd.DataFrame, acum: dict, key: str):
     return (a0, t0), (a1, t1)
 
 
+def nivel_ied_lamina(c: str, monto: float, monto_p: float, de: str) -> dict:
+    """Un nivel de la IED para las láminas; part = None si no se puede dibujar la media dona."""
+    part = cociente(monto, monto_p)
+    ok = pd.notna(part) and monto >= 0 and monto_p > 0 and part <= 1
+    return {"codigo": c, "nombre": TITULOS.get(c, c), "monto": f"{fmt(monto, 0)} mdd", "de": de,
+            "part": float(part) if ok else None,
+            "aviso": "Desinversión neta en el periodo." if pd.notna(monto) and monto < 0
+            else f"Sin participación {de}: el nivel superior tiene desinversión neta o un monto menor."}
+
+
 def seccion_ied(codigo: str, key: str) -> None:
     df, acum = datos_ied()
     codigos = set(df["codigo"])
@@ -1728,11 +1824,13 @@ def seccion_ied(codigo: str, key: str) -> None:
     # Dos filas de 3 columnas: títulos (alineados abajo) y donas, para que las donas queden a la misma altura
     titulos = st.columns(3, vertical_alignment="bottom")
     cols = st.columns(3)
+    niveles_lam = []
     for col_t, col, (c, p) in zip(titulos, cols, niveles):
         nombre = TITULOS.get(c, df.loc[df["codigo"] == c, "nombre"].iloc[0])
         monto = monto_periodo_ied(acum, c, ini, fin)
         monto_p = monto_periodo_ied(acum, p, ini, fin)
         part = cociente(monto, monto_p)
+        niveles_lam.append(nivel_ied_lamina(c, monto, monto_p, frase(c, p)))
         col_t.markdown(f"<div style='text-align:center;font-weight:600;'>"
                        f"{html.escape(c)} {html.escape(nombre)}</div>", unsafe_allow_html=True)
         with col:
@@ -1749,11 +1847,306 @@ def seccion_ied(codigo: str, key: str) -> None:
                 f"{c}: {monto:,.1f} mdd ({part * 100:.1f}%)",
                 f"Resto de {ref}: {monto_p - monto:,.1f} mdd ({(1 - part) * 100:.1f}%)")
             st.plotly_chart(fig, key=f"{key}_dona_{c}", config={"displayModeBar": False})
+    registrar("IED · Participación", f"IED, {rotulo}", "Secretaría de Economía, RNIE. Millones de dólares; cifras "
+              "originalmente publicadas. Las confidenciales cuentan como 0.",
+              spec={"tipo": "ied", "rotulo": rotulo, "niveles": niveles_lam})
     st.caption("Fuente: Secretaría de Economía, Registro Nacional de Inversiones Extranjeras (RNIE), flujos de IED "
                "por actividad económica (SCIAN 2023), millones de dólares corrientes; cifras originalmente "
                "publicadas al cierre de cada trimestre. Montos nacionales por actividad = suma de las entidades "
                "federativas; las cifras confidenciales («C») se cuentan como 0, por lo que pueden quedar por "
                "debajo de lo efectivamente invertido.")
+
+
+# --------------------------------------------------------------------------------------
+# Comercio exterior: exportaciones e importaciones de los bienes (TIGIE) que la correlación asigna a la actividad
+# --------------------------------------------------------------------------------------
+FLUJOS_COMERCIO = {"exportaciones": ("Exportaciones", PALETA[2]), "importaciones": ("Importaciones", "#A9D9C8")}
+MAX_INCIERTO = 0.10     # con más de 10 % del monto reservado o sin asignar no se calculan variaciones ni TMAC
+MAX_RECLASIFICADO = 0.10  # ni tasas que crucen un cambio de tarifa que movió más de 10 % del comercio de la actividad
+MIN_VISIBLE = 0.05      # con menos de 5 % visible, el año se rotula «Reservado» en vez de dibujar una barra casi en cero
+COLOR_PARCIAL = {"exportaciones": "#94AAA0", "importaciones": "#DCEFE8"}
+MAX_SIN_REFERENCIA = 0.5  # ni cuando más de la mitad de los productos tiene montos reservados imposibles de estimar
+FUENTE_COMERCIO = ("Banco de México, Cubo de Comercio Exterior (cifras anuales en dólares); INEGI, correlación "
+                   "TIGIE–SCIAN 2018–2026. No incluye los montos reservados.")
+
+
+@st.cache_data(show_spinner="Leyendo comercio exterior…")
+def cargar_comercio(ruta: str, mtime: float) -> tuple[pd.DataFrame, pd.DataFrame]:  # noqa: ARG001
+    """(productos, montos): montos tiene un renglón por producto y año con comercio; valor NaN = reservado."""
+    d = pd.read_csv(ruta, dtype=str, encoding="utf-8-sig", keep_default_na=False)
+    anios = [c for c in d.columns if c.isdigit()]
+    m = d.reset_index(names="id").melt(["id", "flujo"], anios, var_name="anio", value_name="valor")
+    m = m[m["valor"] != ""].copy()
+    m["anio"] = m["anio"].astype(int)
+    m["valor"] = pd.to_numeric(m["valor"], errors="coerce")
+    # Tamaño probable de un monto reservado: promedio de los años completos en que ese producto sí es visible
+    # Fuera de la vigencia de su código solo hay residuos de unos días: ni sirven de referencia ni cuentan como ocultos
+    vigente = m["anio"].between(m["id"].map(d["desde"].astype(int)), m["id"].map(d["hasta"].astype(int)))
+    m, vigente = m[vigente | m["valor"].notna()].copy(), vigente[vigente | m["valor"].notna()]
+    completos = m[vigente & ~m["anio"].isin(PARCIAL)]
+    ref = completos.groupby("id")["valor"].mean()
+    m["estimado"] = np.where(m["valor"].isna(), m["id"].map(ref) * m["anio"].map(PARCIAL).map(
+        lambda p: p[1] if isinstance(p, tuple) else 1.0), 0.0)
+    return d.drop(columns=anios), m
+
+
+def datos_comercio() -> tuple[pd.DataFrame, pd.DataFrame] | tuple[None, None]:
+    r = ubicar(RUTA_COMERCIO)
+    return cargar_comercio(str(r), r.stat().st_mtime) if r is not None else (None, None)
+
+
+@st.cache_data(show_spinner=False)
+def comercio_de(ruta: str, mtime: float, codigo: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(resumen por flujo y año, montos por producto) de los bienes cuya clase SCIAN está en `codigo`."""
+    prod, m = cargar_comercio(ruta, mtime)
+    pre = prefijos(codigo)
+    # Un producto con varias clases posibles solo se suma si todas están en la actividad; si no, queda como dudoso
+    dentro = {c: [k.startswith(pre) for k in c.split(";")] for c in prod["clases"].unique() if c}
+    grado = prod["clases"].map(lambda c: 0 if not c else 2 if all(dentro[c]) else int(any(dentro[c])))
+    m = m.assign(grado=m["id"].map(grado))
+    mio, duda = m[m["grado"] == 2], m[m["grado"] == 1]
+    r = mio.groupby(["flujo", "anio"]).agg(
+        visible=("valor", lambda s: s.sum(min_count=1)), productos=("id", "size"),
+        reservados=("valor", lambda s: s.isna().sum()), sin_ref=("estimado", lambda s: s.isna().sum()),
+        oculto=("estimado", "sum"))
+    r["dudoso"] = duda.groupby(["flujo", "anio"])["valor"].sum().reindex(r.index).fillna(0)
+    faltante = r["oculto"] + r["dudoso"]
+    r["incierto"] = faltante / (r["visible"].fillna(0) + faltante)
+    r["confiable"] = (r["visible"].notna() & (r["incierto"].fillna(1) <= MAX_INCIERTO)
+                      & (r["sin_ref"] / r["productos"] <= MAX_SIN_REFERENCIA))
+    return r, mio.merge(prod[["tigie", "descripcion", "clases"]], left_on="id", right_index=True)
+
+
+@st.cache_data(show_spinner=False)
+def reclasificado(ruta: str, mtime: float, codigo: str) -> dict[tuple[str, int], float]:
+    """{(flujo, año de la tarifa nueva): parte del comercio de la actividad que entró o salió por el cambio de códigos}.
+
+    Compara, antes y después, qué proporción de cada subpartida (6 dígitos) se asigna a la actividad; si la subpartida es
+    nueva o desapareció, se compara la partida (4 dígitos)."""
+    prod, m = cargar_comercio(ruta, mtime)
+    pre = prefijos(codigo)
+    dentro = {c: bool(c) and all(k.startswith(pre) for k in c.split(";")) for c in prod["clases"].unique()}
+    m = m.assign(mio=m["id"].map(prod["clases"]).map(dentro), h6=m["id"].map(prod["tigie"]).str[:6])
+    m = m[m["h6"].str[:4].isin(m.loc[m["mio"], "h6"].str[:4].unique())]
+    r = {}
+    for corte in CAMBIOS_TARIFA:
+        for f, x in m[m["anio"].isin([corte - 1, corte])].groupby("flujo"):
+            lados = x.groupby("h6")["anio"].nunique()
+            sueltas = set(lados[lados < 2].index.str[:4])
+            x = x.assign(k=x["h6"].where(~x["h6"].str[:4].isin(sueltas), x["h6"].str[:4]))
+            total = x.pivot_table(index="k", columns="anio", values="valor", aggfunc="sum")
+            hay = x.pivot_table(index="k", columns="anio", values="mio", aggfunc="size").reindex(total.index).notna()
+            mio = x[x["mio"]].pivot_table(index="k", columns="anio", values="valor", aggfunc="sum").reindex(
+                index=total.index, columns=total.columns).fillna(0)
+            if total.shape[1] < 2 or not mio.to_numpy().sum():
+                continue
+            parte = (mio / total.where(total > 0)).where(hay, 0)  # todo reservado: no se sabe y no se compara
+            cambio = (parte[corte] - parte[corte - 1]).abs() * total.fillna(0).mean(axis=1)
+            r[f, corte] = float(cambio.sum() / mio.sum().mean())
+    return r
+
+
+def resolver_comercio(codigo: str) -> str | None:
+    """El código o su nivel superior más cercano que tenga bienes con comercio."""
+    prod, _ = datos_comercio()
+    if prod is None:
+        return None
+    clases = {k for c in prod["clases"].unique() if c and ";" not in c for k in [c]}
+    return next((a for a in get_ancestros(codigo) if any(k.startswith(prefijos(a)) for k in clases)), None)
+
+
+def nombre_producto(fila: pd.Series, codigo: str) -> str:
+    """«8708299900 Los demás · …»: a los nombres genéricos se les agrega la actividad, o la partida si ya es la clase."""
+    d = fila["descripcion"].rstrip(". ")
+    if len(d) < 25 or _norm_texto(d).startswith(("los demas", "las demas", "cuando la")):
+        clase = fila["clases"].split(";")[0]
+        actividad = TITULOS.get(clase, clase)
+        d = corto(d, 25) + (f" · {actividad}" if actividad != TITULOS.get(codigo) else f" · partida {fila['tigie'][:4]}")
+    return f"{fila['tigie']} {corto(d, 52)}"
+
+
+def fig_balanza(vis: dict, ok: dict, saldos: dict[int, float], anios: list[int], reservado: dict[str, list[int]]) -> go.Figure:
+    """Exportaciones hacia arriba, importaciones hacia abajo y la balanza como línea, en millones de dólares.
+
+    Los años sin información suficiente van en un tono más claro, como otra serie, y los reservados solo con un rótulo."""
+    x = [str(a) for a in anios]
+    datos = {f: (vis[f] / 1e6).reindex(anios).where(lambda s, f=f: ~s.index.isin(reservado[f])) for f in FLUJOS_COMERCIO}
+    maximo = max((s.max() for s in datos.values() if s.notna().any()), default=0)
+    dec = 0 if maximo >= 1000 else 1
+    fig = go.Figure()
+    for f, (nombre, color) in FLUJOS_COMERCIO.items():
+        firme = ok[f].reindex(anios)
+        for s, nom, col in ((datos[f].where(firme), nombre, color),
+                            (datos[f].where(~firme), f"{nombre} (parcial)", COLOR_PARCIAL[f])):
+            if s.notna().any():
+                fig.add_trace(go.Bar(x=x, y=(s if f == "exportaciones" else -s).values, name=nom, marker_color=col,
+                                     text=["" if pd.isna(v) else fmt(v, dec) for v in s], textposition="outside",
+                                     textfont=dict(color="black"), cliponaxis=False,
+                                     hovertemplate="%{x}: %{text} mdd<extra>" + nom + "</extra>"))
+        for a in reservado[f]:
+            fig.add_annotation(x=anios.index(a), y=0, text="Reservado", showarrow=False, font=dict(size=11, color="#666"),
+                               yshift=10 if f == "exportaciones" else -10)
+    b = pd.Series(saldos).reindex(anios) / 1e6
+    if b.notna().any():
+        rot = ["" if pd.isna(v) else fmt(v, dec) for v in b]
+        fig.add_trace(go.Scatter(x=x, y=b.values, name="Balanza comercial", mode="lines+markers", text=rot,
+                                 line=dict(color=PALETA[1], width=2.5), marker=dict(symbol="diamond", size=9, color=PALETA[1]),
+                                 hovertemplate="%{x}: %{text} mdd<extra>Balanza comercial</extra>"))
+        for i, (v, t) in enumerate(zip(b, rot)):  # x = posición: un «2023» se leería como la categoría número 2023
+            if t:  # hacia el cero, para no encimarse con el valor de la barra
+                fig.add_annotation(x=i, y=v, text=t, showarrow=False, yshift=-17 if v >= 0 else 17,
+                                   bgcolor="rgba(255,255,255,0.88)", borderpad=1, font=dict(size=12, color="black"))
+    fig.add_hline(y=0, line_width=1, line_color="black")
+    lo, hi = min([0, *(-datos["importaciones"].dropna())]), max([0, *datos["exportaciones"].dropna()])
+    aire = (hi - lo) * 0.09
+    fig.update_layout(template="plotly_white", barmode="overlay", bargap=0.25, height=430, showlegend=True,
+                      margin=dict(l=10, r=20, t=30, b=10), legend=LEYENDA_ARRIBA,
+                      xaxis=dict(type="category", title=None, categoryorder="array", categoryarray=x),
+                      yaxis=dict(title="Millones de dólares", rangemode="tozero", tickformat=",",
+                                 range=[lo - aire * (lo < 0), hi + aire * (hi > 0)]))
+    return fig
+
+
+def seccion_comercio(codigo: str, key: str) -> None:
+    anc = resolver_comercio(codigo)
+    r_ = ubicar(RUTA_COMERCIO)
+    res, prod = comercio_de(str(r_), r_.stat().st_mtime, anc)
+    etq = f"{anc} · {TITULOS.get(anc, anc)}"
+    if anc != codigo:
+        st.markdown(badge("Aproximado", "Aproximado") + f"<span style='margin-left:8px;'>{html.escape(codigo)} no tiene "
+                    f"bienes en la correlación; se muestra <b>{html.escape(etq)}</b></span>", unsafe_allow_html=True)
+    else:
+        st.markdown(f"**{etq}**")
+    anios = sorted(int(a) for a in res.index.get_level_values("anio").unique())
+    completos = [a for a in anios if a not in PARCIAL]
+    if not completos:
+        st.info("Solo hay comercio en el año en curso, que aún está incompleto.")
+        return
+    tabla = {f: res.loc[f].reindex(anios) if f in res.index.get_level_values("flujo") else
+             pd.DataFrame(index=anios, columns=res.columns) for f in FLUJOS_COMERCIO}
+    ok = {f: t["confiable"].eq(True) for f, t in tabla.items()}
+    vis = {f: pd.to_numeric(t["visible"]) for f, t in tabla.items()}
+
+    c_anio, c_n, _ = st.columns([1, 1, 3])
+    anio = c_anio.selectbox("Año", completos[::-1], key=f"anio_{key}")
+    previos = [a for a in completos if a < anio]
+    n = 0
+    if previos:
+        tope = anio - previos[0]
+        k_n = f"tmac_{key}"
+        if st.session_state.get(k_n, 1) > tope:  # al elegir un año anterior quedan menos años hacia atrás
+            st.session_state[k_n] = tope
+        n = int(c_n.number_input("Años para la TMAC", 1, tope, key=k_n, **({} if k_n in st.session_state else
+                                                                           {"value": min(2, tope)})))
+
+    movido = reclasificado(str(r_), r_.stat().st_mtime, anc)
+
+    def comparables(f: str, a: int, b: int) -> bool:
+        """¿Hay información suficiente en ambos años y ningún cambio de tarifa entre ellos movió demasiado comercio?"""
+        return bool(ok[f][a] and ok[f][b] and vis[f][a] > 0) and all(
+            movido.get((f, c), 1) <= MAX_RECLASIFICADO for c in CAMBIOS_TARIFA if a < c <= b)
+
+    # Tarjetas: monto, variación anual y TMAC de cada flujo, y saldo
+    ambos = {f: vis[f][anio] for f in FLUJOS_COMERCIO}
+    cols = fila_tarjetas(5, key)
+    for i, (f, (nombre, _c)) in enumerate(FLUJOS_COMERCIO.items()):
+        v, delta = ambos[f], None if ok[f][anio] else "monto parcial"
+        if anio - 1 in previos and comparables(f, anio - 1, anio):
+            delta = f"{pct((v / vis[f][anio - 1] - 1) * 100)} anual"
+        cols[i].metric(f"{nombre} {anio} (mdd)", fmt(v / 1e6), delta,
+                       **({} if ok[f][anio] else {"delta_color": "off", "delta_arrow": "off"}))
+        t = tmac(vis[f][anio - n], v, n) if n and comparables(f, anio - n, anio) else np.nan
+        cols[3 + i].metric(f"TMAC {nombre.lower()}", pct(t, 2) if pd.notna(t) else "N/D",
+                           help=f"Tasa compuesta: (valor final / valor inicial)^(1/{n}) − 1, {anio - n}–{anio}. N/D si "
+                           "alguno de los dos años es parcial o si un cambio de tarifa entre ellos movió más de "
+                           f"{MAX_RECLASIFICADO:.0%} del comercio de la actividad."
+                           if n else "Se necesita un año anterior.")
+
+    def margen_en(a: int) -> float:
+        return sum(tabla[f].at[a, c] for f in FLUJOS_COMERCIO for c in ("oculto", "dudoso"))
+
+    def saldo_en(a: int) -> float:
+        """Exportaciones − importaciones; NaN si falta información o si lo oculto podría cambiar hasta el signo."""
+        s = vis["exportaciones"][a] - vis["importaciones"][a]
+        return s if all(ok[f][a] for f in FLUJOS_COMERCIO) and abs(s) > margen_en(a) else np.nan
+
+    margen, saldo = margen_en(anio), saldo_en(anio)
+    cols[2].metric(f"Saldo {anio} (mdd)", fmt(saldo / 1e6) if pd.notna(saldo) else "N/D",
+                   help="Exportaciones − importaciones. No se muestra si algún flujo no tiene información suficiente o si "
+                        f"el saldo es menor que lo reservado o sin asignar (aprox. {fmt(margen / 1e6)} mdd).")
+    malos = {f: [a for a in completos if not ok[f][a] and pd.notna(tabla[f].at[a, "productos"])] for f in FLUJOS_COMERCIO}
+    hay_malos = any(malos.values())
+    reservado = {f: [a for a in malos[f] if not vis[f][a] > MIN_VISIBLE * (vis[f][a] + tabla[f].at[a, "oculto"])]
+                 for f in FLUJOS_COMERCIO}
+    lista = {k: "; ".join(f"{FLUJOS_COMERCIO[f][0].lower()} {', '.join(map(str, a))}" for f, a in d_.items() if a)
+             for k, d_ in {"parcial": {f: [a for a in malos[f] if a not in reservado[f]] for f in malos},
+                           "reservado": reservado}.items()}
+    movidos = [f"{FLUJOS_COMERCIO[f][0].lower()} en {c} ({v:.0%})" for (f, c), v in movido.items()
+               if v > MAX_RECLASIFICADO and completos[0] < c <= completos[-1]]
+    fig = fig_balanza(vis, ok, {a: vis["exportaciones"][a] - vis["importaciones"][a]
+                                if not any(a in r for r in reservado.values()) else np.nan for a in completos},
+                      completos, reservado)
+    aviso = (f" Montos parciales: {lista['parcial']}." if lista["parcial"] else "") + (
+        f" Reservado: {lista['reservado']}." if lista["reservado"] else "") + (
+        f" Cambio de códigos: {'; '.join(movidos)}." if movidos else "")
+    if fig.data:
+        st.markdown("**Exportaciones, importaciones y balanza comercial** (millones de dólares)")
+        st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"serie_{key}", config=CONFIG_ES)
+        if hay_malos:
+            st.caption(f"**Tono claro = monto parcial**: Banxico reserva montos (NA) o hay productos que no se pueden "
+                       f"asignar a una sola actividad, y eso pesa más de {MAX_INCIERTO:.0%} o no se puede estimar. El monto "
+                       "real es mayor, la balanza de esos años también es parcial y no se calculan tasas con ellos."
+                       + (" «Reservado» = casi todo el monto está oculto." if lista["reservado"] else ""))
+        if movidos:
+            st.caption(f"**Cambio de códigos**: {'; '.join(movidos)}. Entre paréntesis, la parte del comercio de la "
+                       "actividad que entró o salió al cambiar la tarifa; un salto en ese año puede deberse a eso.")
+        registrar("Comercio exterior · Balanza comercial", f"Comercio exterior (millones de dólares), "
+                  f"{completos[0]}-{completos[-1]}. {etq}", FUENTE_COMERCIO + aviso, fig)
+    else:
+        st.info("Todos los montos de esta actividad están reservados.")
+
+    with st.expander("Tabla y calidad del dato por año", expanded=False):
+        filas = []
+        for f, (nombre, _c) in FLUJOS_COMERCIO.items():
+            for a in anios:
+                t = tabla[f].loc[a]
+                if pd.isna(t["productos"]):
+                    continue
+                filas.append({"Flujo": nombre, "Año": f"{a} ({PARCIAL[a][0]})" if a in PARCIAL else str(a),
+                              "Monto visible (mdd)": t["visible"] / 1e6 if pd.notna(t["visible"]) else None,
+                              "Productos": int(t["productos"]), "Con monto reservado": int(t["reservados"]),
+                              "Reservado estimado (mdd)": t["oculto"] / 1e6, "Reservados sin estimar": int(t["sin_ref"]),
+                              "Sin asignar a una actividad (mdd)": t["dudoso"] / 1e6,
+                              "Suficiente": "Sí" if t["confiable"] else "No"})
+        mdd = st.column_config.NumberColumn(format="%,.1f")
+        st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch", column_config={
+            c: mdd for c in ("Monto visible (mdd)", "Reservado estimado (mdd)", "Sin asignar a una actividad (mdd)")})
+        st.caption("Reservado estimado = promedio de los años completos en que ese producto sí es visible; es una "
+                   "aproximación y no se suma al monto. Sin asignar = productos cuyo código corresponde a esta y a otras "
+                   "actividades; tampoco se suman.")
+
+    st.markdown(f"**Principales productos en {anio}**")
+    for col, (f, (nombre, color)) in zip(st.columns(2), FLUJOS_COMERCIO.items()):
+        p = prod[(prod["flujo"] == f) & (prod["anio"] == anio) & (prod["valor"] > 0)].nlargest(10, "valor").iloc[::-1]
+        with col:
+            st.markdown(f"{nombre}")
+            if p.empty:
+                st.info("Sin montos visibles.")
+                continue
+            etiquetas = [nombre_producto(x, anc) for _, x in p.iterrows()]
+            v = p["valor"] / 1e6
+            fig = fig_barras_h(etiquetas, v, [color] * len(p), [fmt(x) for x in v],
+                               "%{customdata}<br>%{x:,.1f} mdd<extra></extra>",
+                               [html.escape(corto(x, 120)) for x in p["descripcion"]], "Millones de dólares", [0, v.max() * 1.25])
+            st.plotly_chart(estilo_ejes(fig), width="stretch", key=f"top_{f}_{key}", config=CONFIG_ES)
+            registrar(f"Comercio exterior · Productos {'exportados' if f == 'exportaciones' else 'importados'}",
+                      f"Principales productos de {'exportación' if f == 'exportaciones' else 'importación'}, {anio}. {etq}",
+                      FUENTE_COMERCIO, fig)
+    st.caption("Fuente: Banco de México, Cubo de Información de Comercio Exterior (cifras anuales del valor en dólares, "
+               "preliminares), agrupadas por actividad con la tabla de correlación TIGIE–SCIAN 2026 del INEGI y, para los códigos que ya no existen, con las de 2018 a 2022. Es el "
+               "comercio de los **bienes que produce** la actividad, sin importar qué empresa los exporta o importa. "
+               "Los productos con monto reservado no aparecen en la lista. Quedan fuera los capítulos 98 y 99 "
+               "(operaciones especiales).")
 
 
 # --------------------------------------------------------------------------------------
@@ -1795,10 +2188,10 @@ def anualizar(F: "Fuente", clave: str, como: str) -> pd.Series:
 
 
 def texto_tmac(s: pd.Series, n: int = ANIOS_TMAC_LAMINA) -> str:
-    """TMAC con la definición del tablero: promedio simple de las n tasas anuales (ver tarjeta_tmac)."""
+    """TMAC compuesta de los últimos n años (ver tmac)."""
     fin = int(s.index.max())
-    v = s.reindex(range(fin - n, fin + 1))
-    valor = f"{(v / v.shift(1) - 1).iloc[1:].mean() * 100:.1f}%" if (v > 0).all() else "n.d."
+    t = tmac(s.get(fin - n, np.nan), s[fin], n)
+    valor = "n.d." if pd.isna(t) else f"{t:.1f}%"
     return f"TMAC<sup>2</sup> {fin - n}-{fin}: {valor}{'' if valor.endswith('.') else '.'}"
 
 
@@ -1972,9 +2365,11 @@ PRODUCCION_LAMINA = [
     ("Ingresos y gastos totales", [("EMEC · Ingresos por suministro de bienes y servicios",
                                     "Ingresos por suministro de bienes y servicios", "mean")],
      "Encuesta Mensual sobre Empresas Comerciales, promedio anual"),
-    ("Ingresos totales", [("EMS · Ingresos por suministro de bienes y servicios",
-                           "Ingresos por suministro de bienes y servicios", "mean")],
-     "Encuesta Mensual de Servicios, promedio anual (los archivos no incluyen gastos)"),
+    ("Ingresos y gastos totales", [("EMS · Ingresos por suministro de bienes y servicios",
+                                    "Ingresos por suministro de bienes y servicios", "mean"),
+                                   ("EMS · Gastos por consumo de bienes y servicios",
+                                    "Gastos por consumo de bienes y servicios", "mean")],
+     "Encuesta Mensual de Servicios, promedio anual"),
     ("Producción", [("EMIM · Valor de producción", "Valor de producción (pesos corrientes)", "sum"),
                     ("EMIM · Índice de volumen físico", "Volumen físico", "mean")],
      "Encuesta Mensual de la Industria Manufacturera"),
@@ -1988,6 +2383,13 @@ OCUPACION_LAMINA = [
                    ("EMIM", "Encuesta Mensual de la Industria Manufacturera"))],
     ("Puestos de trabajo remunerados", [("Puestos de trabajo ocupados remunerados", "Puestos", "sum")],
      "INEGI, Sistema de Cuentas Nacionales; el último año es preliminar"),
+]
+
+REMUNERACIONES_LAMINA = [
+    ("Remuneraciones totales", [("EMEC · Remuneraciones totales", "Remuneraciones totales", "mean")],
+     "Encuesta Mensual sobre Empresas Comerciales, promedio anual"),
+    ("Remuneraciones totales", [("EMS · Remuneraciones totales", "Remuneraciones totales", "mean")],
+     "Encuesta Mensual de Servicios, términos reales, promedio anual"),
 ]
 
 
@@ -2021,48 +2423,23 @@ def grafica_lamina(codigo: str, opciones: list) -> dict | None:
     return None
 
 
-def ied_lamina(codigo: str, fin: tuple[int, int] | None) -> dict | None:
-    """IED acumulada desde el 1T de tres años antes hasta `fin` (año, trimestre), por sector, subsector y rama."""
-    df, acum = datos_ied()
-    if df is None or fin is None:
-        return None
-    ini = (max(int(df["anio"].min()), fin[0] - 3), 1)
-    niveles = []
-    for c, p in niveles_ied(codigo, set(df["codigo"])):
-        monto, monto_p = monto_periodo_ied(acum, c, ini, fin), monto_periodo_ied(acum, p, ini, fin)
-        part = cociente(monto, monto_p)
-        de = "de la IED total" if p == TOTAL_IED else f"del {nivel_de(p).lower()} {p}"
-        ok = pd.notna(part) and monto >= 0 and monto_p > 0 and part <= 1
-        niveles.append({"codigo": c, "nombre": TITULOS.get(c, c), "monto": f"{fmt(monto, 0)} mdd", "de": de,
-                        "part": float(part) if ok else None,
-                        "aviso": "Desinversión neta en el periodo." if pd.notna(monto) and monto < 0
-                        else f"Sin participación {de}: el nivel superior tiene desinversión neta o un monto menor."})
-    if not niveles:
-        return None
-    return {"rotulo": f"{etiqueta_trim(*ini, True)} – {fin[1]}T{fin[0]}", "niveles": niveles}
+def registrar_anuales(codigo: str) -> None:
+    """Ofrece en la barra los índices anuales (2018 = 100) de producción o ingresos, ocupación y remuneraciones. No están en la ficha."""
+    for opciones in (PRODUCCION_LAMINA, OCUPACION_LAMINA, REMUNERACIONES_LAMINA):
+        g = grafica_lamina(codigo, opciones)
+        if g is None:
+            continue
+        anios = sorted({a for s in g["series"] for a in s["valores"]})
+        series = [{"nombre": s["nombre"], "valores": [s["valores"].get(a) for a in anios], "barra": False,
+                   "color": PALETA[i], "ancho": 2.5, "guiones": False, "marcas": True} for i, s in enumerate(g["series"])]
+        nota = g["nota"] if g["nota"].startswith("INEGI") else f"INEGI, {g['nota']}"
+        registrar(f"Anual · {g['titulo']}", f"{g['titulo']}: {g['unidad'][0].lower()}{g['unidad'][1:]}. "
+                  f"{g['codigo']} · {g['nombre']}", f"{nota}.",
+                  spec={"tipo": "xy", "x": [str(a) for a in anios], "series": series, "referencia": 100.0,
+                        "titulo_eje": g["unidad"], "final": True})
 
 
-def selector_ied_lamina() -> tuple[int, int] | None:
-    """Trimestre final de la IED de la lámina (por defecto, el último publicado)."""
-    df, acum = datos_ied()
-    if df is None:
-        return None
-    a_min = int(df["anio"].min())
-    ops = [(int(a), int(t)) for a, t in sorted(set(zip(df["anio"], df["trimestre"])), reverse=True)
-           if periodo_valido_ied(acum, (max(a_min, a - 3), 1), (a, t))]
-    return st.selectbox("IED acumulada hasta", ops, format_func=lambda x: f"{x[1]}T{x[0]}", key="ied_fin_lamina", width=220)
-
-
-def datos_lamina_2(codigo: str, fin_ied: tuple[int, int] | None) -> dict:
-    prod, ocup = grafica_lamina(codigo, PRODUCCION_LAMINA), grafica_lamina(codigo, OCUPACION_LAMINA)
-    notas = ["Fuente: elaborado con información del INEGI y la Secretaría de Economía. 1/ RNIE, millones de dólares; "
-             "cifras originalmente publicadas. Las confidenciales cuentan como 0."]
-    notas += [f"{i}/ {g['nota']}." for i, g in ((2, prod), (3, ocup)) if g]
-    return {"titulo": TITULOS.get(codigo, codigo), "codigo": codigo, "ied": ied_lamina(codigo, fin_ied),
-            "produccion": prod, "ocupacion": ocup, "notas": " ".join(notas)}
-
-
-def seccion_presentacion(codigo: str) -> None:
+def datos_lamina_1(codigo: str) -> dict:
     niveles = [a for a in reversed(get_ancestros(codigo)) if nivel_de(a) in ("Sector", "Subsector", "Rama")]
     bloques, usadas = [], set()
     for a in niveles:
@@ -2077,7 +2454,7 @@ def seccion_presentacion(codigo: str) -> None:
     if "censos" in usadas:
         n4 += ". Participaciones: Censos Económicos 2024 (datos de 2023), porque la encuesta solo publica índices"
     notas = ["Fuente: elaborado con información del INEGI. 1/ Valores constantes; promedio de los trimestres del año.",
-             "2/ TMAC: Tasa Media Anual de Crecimiento, promedio simple de las tasas anuales."]
+             "2/ TMAC: Tasa Media Anual de Crecimiento compuesta: (valor final / valor inicial)<sup>1/n</sup> – 1."]
     if "Puestos de trabajo ocupados remunerados" in usadas:
         notas.append("3/ Sistema de Cuentas Nacionales; el último año es preliminar.")
     if n4:
@@ -2086,24 +2463,113 @@ def seccion_presentacion(codigo: str) -> None:
     D = denue_lamina(codigo)
     if D and D["codigo"] != codigo:
         notas.append(f"El DENUE no tiene registros para {codigo}; se muestra {D['codigo']}.")
-    # st.iframe y no st.html: st.html elimina los SVG (mapa y dona). Todo texto de datos va escapado en lamina.py
-    lamina_1 = {"titulo": TITULOS.get(codigo, codigo), "codigo": codigo, "bloques": bloques,
-                "caja": caja_lamina(codigo), "denue": D, "notas": " ".join(notas)}
+    return {"titulo": TITULOS.get(codigo, codigo), "codigo": codigo, "bloques": bloques,
+            "caja": caja_lamina(codigo), "denue": D, "notas": " ".join(notas)}
+
+
+# --------------------------------------------------------------------------------------
+# Gráficas elegidas en la barra lateral. st.session_state["pres_graficas"] es la lista, en orden de aparición, de
+# {"codigo", "clave" (nombre en CATALOGO), "nombre", "titulo", "fuente", "spec"}; se conserva al cambiar de actividad
+# --------------------------------------------------------------------------------------
+def leer_catalogo(codigo: str, clave: str) -> dict:
+    g = CATALOGO[clave]
+    return {"codigo": codigo, "clave": clave, "nombre": TITULOS.get(codigo, codigo), "titulo": g["titulo"],
+            "fuente": g["fuente"], "spec": g["spec"] or leer_figura(g["fig"], **g["lectura"])}
+
+
+def quitar_grafica(codigo: str | None = None, clave: str | None = None) -> None:
+    """Quita una gráfica de la presentación, o todas si no se indica cuál."""
+    st.session_state["pres_graficas"] = [
+        g for g in st.session_state["pres_graficas"] if codigo is not None and (g["codigo"], g["clave"]) != (codigo, clave)]
+    for k in [k for k in st.session_state if str(k).startswith("pres_sel_")]:
+        c = k.removeprefix("pres_sel_")
+        st.session_state[k] = [g["clave"] for g in st.session_state["pres_graficas"] if g["codigo"] == c]
+
+
+def mover_grafica(i: int, paso: int) -> None:
+    lista = st.session_state["pres_graficas"]
+    if 0 <= i + paso < len(lista):
+        lista[i], lista[i + paso] = lista[i + paso], lista[i]
+
+
+def selector_graficas(codigo: str) -> None:
+    """Apartado «Presentación» de la barra lateral. Va después de la ficha: necesita el CATALOGO completo."""
+    lista = st.session_state.setdefault("pres_graficas", [])
+    propias = [g["clave"] for g in lista if g["codigo"] == codigo]
+    opciones = list(CATALOGO) + [c for c in propias if c not in CATALOGO]
+    key = f"pres_sel_{codigo}"
+    if key not in st.session_state:
+        st.session_state[key] = propias
+    elegidas = st.multiselect(f"Gráficas de {codigo}", opciones, key=key, placeholder="Elige gráficas",
+                              help="Se agregan tal como se ven en la «Ficha completa»: mismo periodo, componentes y "
+                                   "transformación. Las «Anual» son índices 2018 = 100 que solo están aquí. "
+                                   "Puedes cambiar de actividad y seguir agregando.")
+    lista[:] = [g for g in lista if g["codigo"] != codigo or g["clave"] in elegidas]
+
+    # Al volver a una actividad, la ficha arranca con sus valores por defecto: una gráfica ya agregada solo se
+    # actualiza si cambió entre dos recargas seguidas de la misma actividad, es decir, si se modificó en la ficha
+    antes = st.session_state.get("pres_vistas", {})
+    antes = antes["graficas"] if antes.get("codigo") == codigo else {}
+    vistas = {c: leer_catalogo(codigo, c) for c in elegidas if c in CATALOGO}
+    for i, g in enumerate(lista):
+        nueva = vistas.get(g["clave"]) if g["codigo"] == codigo else None
+        if nueva and g["clave"] in antes and nueva != antes[g["clave"]]:
+            lista[i] = nueva
+    lista += [vistas[c] for c in elegidas if c in vistas and c not in propias]
+    st.session_state["pres_vistas"] = {"codigo": codigo, "graficas": vistas}
+
+    if lista:
+        n_act = len({g["codigo"] for g in lista})
+        st.caption(f"{len(lista)} gráfica{'s' * (len(lista) > 1)} de {n_act} actividad{'es' * (n_act > 1)} en la "
+                   "presentación. Ordénalas y descárgalas en la pestaña «Presentación».")
+        st.button("Quitar todas", key="pres_vaciar", icon=":material/delete:", on_click=quitar_grafica)
+
+
+def lista_graficas(lista: list[dict]) -> None:
+    with st.expander(f"Gráficas agregadas ({len(lista)})", expanded=len(lista) <= 6, key="pres_lista"):
+        for i, g in enumerate(lista):
+            ident = f"{g['codigo']}_{g['clave']}"
+            with st.container(horizontal=True, vertical_alignment="center", key=f"fila_{ident}"):
+                st.markdown(f"{i + 1}. **{g['codigo']}** · {g['clave']}", width="stretch")
+                st.button("Subir", key=f"sube_{ident}", icon=":material/arrow_upward:", disabled=i == 0,
+                          on_click=mover_grafica, args=(i, -1))
+                st.button("Bajar", key=f"baja_{ident}", icon=":material/arrow_downward:", disabled=i == len(lista) - 1,
+                          on_click=mover_grafica, args=(i, 1))
+                st.button("Quitar", key=f"quita_{ident}", icon=":material/close:", on_click=quitar_grafica,
+                          args=(g["codigo"], g["clave"]))
+
+
+def seccion_presentacion(codigo: str) -> None:
+    lista = list(st.session_state.get("pres_graficas", []))
     with st.container(horizontal=True, vertical_alignment="bottom"):
-        lamina_2 = datos_lamina_2(codigo, selector_ied_lamina())
+        por_lamina = 2
+        con_resumen = True
+        if lista:
+            por_lamina = st.segmented_control("Gráficas por lámina", [1, 2], default=2, required=True, key="pres_por_lamina")
+            con_resumen = st.toggle(f"Incluir la lámina resumen de {codigo}", value=True, key="pres_resumen")
+        resumen = datos_lamina_1(codigo) if con_resumen else None
         # Los archivos se generan al dar clic (data recibe una función), no en cada recarga
+        titulo = f"{TITULOS.get(codigo, codigo)} – {codigo}"
         for etiqueta, ext, mime, generar in (
                 ("Descargar PowerPoint", "pptx",
                  "application/vnd.openxmlformats-officedocument.presentationml.presentation", presentacion_pptx),
                 ("Descargar PDF", "pdf", "application/pdf", presentacion_pdf)):
             if generar is None:
                 continue
-            st.download_button(etiqueta, partial(generar, lamina_1, lamina_2), f"presentacion_{codigo}.{ext}", mime,
+            st.download_button(etiqueta, partial(generar, titulo, resumen, lista, por_lamina, estados_lamina()),
+                               f"presentacion_{codigo}.{ext}", mime,
                                key=f"descarga_{ext}", icon=":material/download:", on_click="ignore")
     if presentacion_pptx is None:
         st.caption("Para descargar la presentación, instala las librerías: `pip install -r requirements.txt`")
-    st.iframe(html_presentacion(lamina_1, lamina_2),
-              alt=f"Láminas de {codigo} · {TITULOS.get(codigo, codigo)}")
+    if lista:
+        lista_graficas(lista)
+    else:
+        st.caption("Para agregar más gráficas, elígelas en el apartado «Presentación» de la barra lateral.")
+    # st.iframe y no st.html: st.html elimina los SVG (mapa y dona). Todo texto de datos va escapado en lamina.py
+    cuerpo = CSS_LAMINA + (html_lamina(resumen) if resumen else "")
+    if lista:
+        cuerpo += html_graficas(lista, por_lamina, estados_lamina())
+    st.iframe(cuerpo, alt=f"Láminas de {codigo} · {TITULOS.get(codigo, codigo)}")
 
 
 # --------------------------------------------------------------------------------------
@@ -2164,6 +2630,8 @@ titulo_pildora("Gráficas", tamano="1.05rem", padding="4px 16px", margen="8px 0"
 MODO = st.sidebar.selectbox("Transformación de las series", MODOS, key="modo")
 ANIOS = st.sidebar.slider("Años a mostrar", 1, 20, 5, key="anios",
                           help="Ventana de las gráficas y tablas, terminando en el periodo de referencia de cada fuente.")
+barra_presentacion = st.sidebar.container()  # se llena al final, cuando ya se sabe qué gráficas hay
+titulo_pildora("Presentación", tamano="1.05rem", padding="4px 16px", margen="8px 0", contenedor=barra_presentacion)
 
 # --------------------------------------------------------------------------------------
 # Encabezado de la ficha
@@ -2251,13 +2719,21 @@ DIAG.append({"Fuente": "Inversión Extranjera Directa (SE)", "Disponible": disp_
              "Tipo": ("Exacto" if niv_ied[-1][0] == CODIGO else "Aproximado") if niv_ied else "—",
              "Último periodo": f"{int(_ult['trimestre'])}T{int(_ult['anio'])}" if niv_ied else "—"})
 
-tab_ficha, tab_presentacion = st.tabs(["Ficha completa", "Presentación"])
+# Comercio exterior (Banxico): solo actividades que producen bienes
+try:
+    anc_comercio = resolver_comercio(CODIGO)
+    disp_comercio = ("Sí" if anc_comercio else "No cubre este sector" if ubicar(RUTA_COMERCIO) else
+                     f"No se encontró {RUTA_COMERCIO.as_posix()} (ejecuta scripts/comercio_exterior.py)")
+except Exception as e:  # noqa: BLE001
+    anc_comercio, disp_comercio = None, f"Error al cargar: {e}"
+DIAG.append({"Fuente": "Comercio exterior (Banxico)", "Disponible": disp_comercio,
+             "Código mostrado": f"{anc_comercio} · {TITULOS.get(anc_comercio, anc_comercio)}" if anc_comercio else "—",
+             "Nivel del dato": nivel_de(anc_comercio) if anc_comercio else "—",
+             "Tipo": ("Exacto" if anc_comercio == CODIGO else "Aproximado") if anc_comercio else "—",
+             "Último periodo": str(max(a for a in datos_comercio()[1]["anio"].unique() if a not in PARCIAL))
+             if anc_comercio else "—"})
 
-with tab_presentacion:
-    try:
-        seccion_presentacion(CODIGO)
-    except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo mostrar la presentación: {e}")
+tab_ficha, tab_presentacion = st.tabs(["Ficha completa", "Presentación"])
 
 with tab_ficha:
     # Resumen de cobertura: qué fuente aporta dato, a qué nivel, y cuáles no tienen
@@ -2306,6 +2782,15 @@ with tab_ficha:
         except Exception as e:  # noqa: BLE001
             st.error(f"No se pudo mostrar la IED: {e}")
 
+    if anc_comercio:
+        num += 1
+        st.divider()
+        titulo_pildora(f"{num} · Comercio exterior")
+        try:
+            seccion_comercio(CODIGO, key="comercio")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo mostrar el comercio exterior: {e}")
+
     if anc_censos:
         num += 1
         st.divider()
@@ -2323,3 +2808,21 @@ with tab_ficha:
             seccion_denue(CODIGO, key="denue")
         except Exception as e:  # noqa: BLE001
             st.error(f"No se pudo mostrar el DENUE: {e}")
+
+# Después de la ficha: las secciones ya registraron sus gráficas en CATALOGO
+if leer_figura is not None:
+    with barra_presentacion:
+        try:
+            registrar_anuales(CODIGO)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudieron calcular los índices anuales: {e}")
+        try:
+            selector_graficas(CODIGO)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudieron listar las gráficas: {e}")
+
+with tab_presentacion:
+    try:
+        seccion_presentacion(CODIGO)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo mostrar la presentación: {e}")
