@@ -29,7 +29,9 @@ def agregar_denue(ruta_raw="data/raw/denue", ruta_intermediate="data/intermediat
     columnas = {"cve_ent": "estado", "codigo_act": "clase_scian", "per_ocu": "tamano"}
     partes = []
     for archivo in tqdm(archivos, desc="Agregando DENUE"):
-        d = pd.read_csv(archivo, encoding="latin-1", usecols=list(columnas), dtype=str)
+        # Desde la edición 11/2026 INEGI publica los encabezados en MAYÚSCULAS: se normalizan a minúsculas
+        d = (pd.read_csv(archivo, encoding="latin-1", usecols=lambda c: c.lower() in columnas, dtype=str)
+               .rename(columns=str.lower))
         partes.append(d.rename(columns=columnas)
                        .groupby(list(columnas.values()), dropna=False).size())
     # Un estado puede venir en varios archivos (p. ej. 15_1 y 15_2): se suman

@@ -41,7 +41,9 @@ def main() -> None:
         raise FileNotFoundError(f"No hay archivos denue_inegi_*.csv en {RUTA_RAW}")
     partes = []
     for f in archivos:
-        d = pd.read_csv(f, encoding="latin-1", usecols=COLUMNAS, dtype=str, on_bad_lines="skip")
+        # Desde la edición 11/2026 INEGI publica los encabezados en MAYÚSCULAS: se normalizan a minúsculas
+        d = pd.read_csv(f, encoding="latin-1", usecols=lambda c: c.lower() in COLUMNAS, dtype=str,
+                        on_bad_lines="skip").rename(columns=str.lower)
         d["estrato"] = d["per_ocu"].map(estrato_grande)
         d = d.dropna(subset=["estrato"])
         partes.append(d)
