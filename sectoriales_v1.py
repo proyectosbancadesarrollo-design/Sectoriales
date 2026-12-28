@@ -67,6 +67,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from scripts.calendario_fuentes import CALENDARIO, fechas_de
 from scripts.censos_ue import cargar_base as cargar_base_censos
 from scripts.censos_ue import por_entidad as por_entidad_censos
 from scripts.comercio_exterior import CAMBIOS_TARIFA, PARCIAL
@@ -2949,6 +2950,58 @@ ANIOS = st.sidebar.slider("Años a mostrar", 1, 20, 5, key="anios",
                           help="Ventana de las gráficas y tablas, terminando en el periodo de referencia de cada fuente.")
 barra_presentacion = st.sidebar.container()  # se llena al final, cuando ya se sabe qué gráficas hay
 titulo_pildora("Presentación", tamano="1.05rem", padding="4px 16px", margen="8px 0", contenedor=barra_presentacion)
+
+# --------------------------------------------------------------------------------------
+# Tabla de fuentes: último dato cargado, última actualización y próxima publicación
+#   Las fechas están en scripts/calendario_fuentes.py
+# --------------------------------------------------------------------------------------
+def periodo_cargado(serie: str) -> str:
+    """Último periodo con dato de una fuente: AAAA/MM o AAAA/T#."""
+    if serie == "IED":
+        d, _ = datos_ied()
+        if d is None:
+            raise FileNotFoundError(RUTA_IED.as_posix())
+        u = d.sort_values(["anio", "trimestre"]).iloc[-1]
+        return f"{int(u['anio'])}/T{int(u['trimestre'])}"
+    F = obtener(serie)
+    ts = F.wide.dropna(how="all").index.max()
+    return f"{ts.year}/T{ts.quarter}" if F.freq == "Q" else f"{ts.year}/{ts.month:02d}"
+
+
+def tabla_fuentes() -> pd.DataFrame:
+    def dia(f) -> str:
+        return f"{f.day} {MESES[f.month].lower()} {f.year}"
+
+    hoy = pd.Timestamp.now(tz="America/Mexico_City").date()
+    filas = []
+    for c in CALENDARIO:
+        try:  # si las series de una encuesta van a distinto mes, cuenta la más atrasada
+            periodo = c.get("cargada") or min(periodo_cargado(s) for s in c["series"])
+        except Exception:  # noqa: BLE001  (el detalle del error sale en la ficha)
+            periodo = None
+        ultima, proxima = fechas_de(c, periodo)
+        anio, _, sub = (periodo or "").partition("/")
+        if "series" in c and periodo:
+            texto = f"{sub[1:]}T {anio}" if sub.startswith("T") else f"{MESES[int(sub)]} {anio}"
+        else:
+            texto = periodo or "No disponible"
+        filas.append({
+            "Fuente": c["fuente"], "Institución": c["institucion"], "Último dato": texto,
+            "Última actualización": "—" if ultima is None else dia(ultima) + (" (consulta)" if c.get("consulta") else ""),
+            "Próxima actualización": "Sin fecha anunciada" if proxima is None else
+                                     ("A más tardar " if c.get("limite") else "") + dia(proxima),
+            "Estado": "Sin verificar" if ultima is None else
+                      "Vigente a la consulta" if c.get("consulta") else
+                      "Hay datos nuevos por cargar" if proxima and hoy >= proxima else "Vigente"})
+    return pd.DataFrame(filas)
+
+
+with st.expander("Fuentes de información y fechas de actualización", expanded=True, icon=":material/event_available:"):
+    st.dataframe(tabla_fuentes(), hide_index=True, width="stretch", height="content",
+                 alt="Fuentes del tablero con su último dato, última actualización y próxima publicación")
+    st.caption("Última actualización = día en que la institución publicó los datos cargados. «(consulta)» = la fuente no "
+               "anuncia fechas y se muestra el día en que se descargó. Próximas fechas: calendario de difusión 2027 del "
+               "INEGI; para la IED, plazo de publicación de la Secretaría de Economía.")
 
 # --------------------------------------------------------------------------------------
 # Encabezado de la ficha
