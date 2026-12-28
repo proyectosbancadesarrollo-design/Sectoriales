@@ -11,7 +11,9 @@ Archivos (en `data/intermediate/`) y en qué sección se usan:
     pib.xlsx              1 · PIB trimestral (todas las actividades, hasta rama)
     puestos.csv           2 · Puestos de trabajo ocupados remunerados (SCNM, anual, hasta rama)
                           (lo genera `python scripts/puestos.py` desde raw/CBS_10.csv)
-    emim_po.xlsx          Manufactura · EMIM · Personal ocupado (hasta clase)
+    emim_po_indice.csv    Manufactura · EMIM · Índice de personal ocupado total publicado por el INEGI (hasta clase)
+                          (lo genera `python scripts/emim_po_indice.py` desde raw/emim_po_indice)
+    emim_po.xlsx          Manufactura · EMIM · Personal ocupado, número de personas (hasta clase)
     emim_vppe.xlsx        Manufactura · EMIM · Valor de producción (hasta clase)
     emim_ivfp.csv         Manufactura · EMIM · Índice de volumen físico (hasta clase)
     emec_po.xlsx          Comercio · EMEC · Personal ocupado (índice, hasta rama)
@@ -126,9 +128,16 @@ FUENTES = {
         nota="INEGI · SCNM, Cuenta de Bienes y Servicios (base 2018). Puestos dependientes de la razón social; "
              "el último año es preliminar. En el sector 11 incluye el total de puestos (remunerados y no "
              "remunerados)."),
+    "EMIM · Índice de personal ocupado": dict(
+        tipo="scian", archivo="emim_po_indice.csv", freq="M", aditivo=False, raiz="31-33",
+        restringir=True, unidades="Índice (2018 = 100)",
+        nota="Índice de personal ocupado total que publica el INEGI (base 2018 = 100). Es la referencia para medir "
+             "el crecimiento del empleo en la manufactura."),
     "EMIM · Personal ocupado": dict(
         tipo="scian", archivo="emim_po.xlsx", freq="M", aditivo=True, raiz="31-33",
-        restringir=True, unidades="Personas"),
+        restringir=True, unidades="Personas",
+        nota="Número de personas: sirve para ver tamaño, composición y participaciones. Sus variaciones pueden "
+             "diferir de las del índice publicado por el INEGI; para medir crecimiento usa el índice."),
     "EMIM · Valor de producción": dict(
         tipo="scian", archivo="emim_vppe.xlsx", freq="M", aditivo=True, raiz="31-33",
         restringir=True, unidades="Miles de pesos corrientes"),
@@ -166,7 +175,8 @@ SECCIONES = [
     ("Producto Interno Bruto", ["PIB trimestral (precios constantes)"]),
     ("Puestos de trabajo ocupados remunerados", ["Puestos de trabajo ocupados remunerados"]),
     ("Manufactura · Encuesta Mensual de la Industria Manufacturera (EMIM)",
-     ["EMIM · Valor de producción", "EMIM · Índice de volumen físico", "EMIM · Personal ocupado"]),
+     ["EMIM · Valor de producción", "EMIM · Índice de volumen físico", "EMIM · Índice de personal ocupado",
+      "EMIM · Personal ocupado"]),
     ("Comercio · Encuesta Mensual sobre Empresas Comerciales (EMEC)",
      ["EMEC · Ingresos por suministro de bienes y servicios", "EMEC · Personal ocupado",
       "EMEC · Remuneraciones totales"]),
@@ -854,6 +864,8 @@ FUENTE_LAMINA = {
         "Puestos", "INEGI, Sistema de Cuentas Nacionales, puestos de trabajo; el último año es preliminar."),
     "EMIM · Valor de producción": ("EMIM valor", "INEGI, EMIM, valor de producción a precios corrientes."),
     "EMIM · Índice de volumen físico": ("EMIM volumen", "INEGI, EMIM, índice de volumen físico."),
+    "EMIM · Índice de personal ocupado": (
+        "EMIM índice de personal", "INEGI, EMIM, índice de personal ocupado total, 2018 = 100."),
     "EMIM · Personal ocupado": ("EMIM personal", "INEGI, EMIM, personal ocupado."),
     "EMEC · Ingresos por suministro de bienes y servicios": ("EMEC ingresos", "INEGI, EMEC, índice de ingresos."),
     "EMEC · Personal ocupado": ("EMEC personal", "INEGI, EMEC, índice de personal ocupado."),
@@ -2422,6 +2434,8 @@ ANIOS_TMAC_LAMINA = 3
 TAMANOS_GRANDES = ["101 a 250 personas", "251 y más personas"]  # «grande» en la lámina = más de 100 personas
 TAMANOS_LAMINA = {"Micro": TAMANOS[:2], "PyME": TAMANOS[2:5], "Grande": TAMANOS_GRANDES}
 
+# Fuentes en personas cuya TMAC se toma del índice que publica el INEGI
+INDICE_PUBLICADO = {"EMIM · Personal ocupado": "EMIM · Índice de personal ocupado"}
 # (fuente, nombre en la lámina, cómo se anualiza, unidad)
 ENCUESTAS_LAMINA = [
     ("EMIM · Valor de producción", "Valor de producción", "sum", "miles"),
@@ -2521,7 +2535,12 @@ def bloque_lamina(codigo: str, sector: str) -> tuple[dict, set[str]]:
         s = anualizar(F, codigo, como)
         if s.empty:
             return False
-        fin, detalle = int(s.index.max()), [texto_tmac(s)]
+        s_tmac = s
+        if nombre in INDICE_PUBLICADO:
+            I = obtener(INDICE_PUBLICADO[nombre])
+            s_tmac = anualizar(I, codigo, como) if I.resolver(codigo) == codigo else pd.Series(dtype=float)
+        fin = int(s.index.max())
+        detalle = [texto_tmac(s_tmac) if len(s_tmac) else "TMAC<sup>2</sup>: n.d."]
         if unidad == "indice":
             encabezado = f"{titulo}<sup>{sup}</sup>"
             if codigo != sector:
@@ -2664,9 +2683,11 @@ PRODUCCION_LAMINA = [
     ("PIB", [("PIB trimestral (precios constantes)", "PIB", "mean")], "INEGI, valores constantes"),
 ]
 OCUPACION_LAMINA = [
-    *[("Personal ocupado total", [(f"{e} · Personal ocupado", "Personal ocupado", "mean")], f"{n}, promedio anual")
-      for e, n in (("EMEC", "Encuesta Mensual sobre Empresas Comerciales"), ("EMS", "Encuesta Mensual de Servicios"),
-                   ("EMIM", "Encuesta Mensual de la Industria Manufacturera"))],
+    *[("Personal ocupado total", [(f, "Personal ocupado", "mean")], f"{n}, promedio anual")
+      for f, n in (("EMEC · Personal ocupado", "Encuesta Mensual sobre Empresas Comerciales"),
+                   ("EMS · Personal ocupado", "Encuesta Mensual de Servicios"),
+                   ("EMIM · Índice de personal ocupado",
+                    "Encuesta Mensual de la Industria Manufacturera, índice publicado"))],
     ("Puestos de trabajo remunerados", [("Puestos de trabajo ocupados remunerados", "Puestos", "sum")],
      "INEGI, Sistema de Cuentas Nacionales; el último año es preliminar"),
 ]
@@ -2738,7 +2759,8 @@ def datos_lamina_1(codigo: str) -> dict:
         b, u = bloque_lamina(a, niveles[0])
         bloques.append(b)
         usadas |= u
-    encuesta = {"EMIM": "Encuesta Mensual de la Industria Manufacturera, valores corrientes",
+    encuesta = {"EMIM": "Encuesta Mensual de la Industria Manufacturera, valores corrientes; la TMAC del personal ocupado usa el "
+                        "índice publicado",
                 "EMEC": "Encuesta Mensual sobre Empresas Comerciales, índices (promedio anual)",
                 "EMS": "Encuesta Mensual de Servicios, índices (promedio anual)",
                 "ENEC": "Encuesta Nacional de Empresas Constructoras, valores constantes, según los tipos de obra asignados"}
