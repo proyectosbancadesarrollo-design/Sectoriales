@@ -202,6 +202,7 @@ body {{ margin:0; font-family:'Source Sans', 'Source Sans Pro', 'Segoe UI', Aria
 
 
 def _bloque(b: dict, i: int) -> str:
+    i = b.get("escalon", i)  # varios códigos del mismo nivel comparten sangría y color
     items = []
     for ind in b["indicadores"]:
         sub = "".join(f"<li>{s}</li>" for s in ind["detalle"])
@@ -214,7 +215,7 @@ def _bloque(b: dict, i: int) -> str:
 def _caja(c: dict | None) -> str:
     if not c:
         return ""
-    lista = ", ".join((f"<u>{_e(n)} ({_e(k)})</u>" if k == c["elegido"] else f"{_e(n)} ({_e(k)})")
+    lista = ", ".join((f"<u>{_e(n)} ({_e(k)})</u>" if k in c["elegidos"] else f"{_e(n)} ({_e(k)})")
                       for k, n in c["hijos"])
     return f"<div class='lam-caja'>{_e(c['intro'])} {lista}.</div>"
 

@@ -1,11 +1,11 @@
 """
-Láminas con las gráficas elegidas en la barra lateral («Presentación») de v_prueba.py.
+Láminas armadas en la pestaña «Diseñador de presentación» de sectoriales_v2.py.
 
 leer_figura() pasa una figura de Plotly de la ficha a un diccionario ligero, y laminas_graficas() lo dibuja en
 cualquiera de los lienzos de descargas_lamina.py. En PowerPoint las barras, líneas y donas son gráficas nativas
 (se pueden editar); en el PDF y en la vista previa se dibujan con trazos.
 Tipos: "barras" (una serie), "xy" (barras apiladas y/o líneas), "balanza" (exportaciones, importaciones y saldo de
-«Comercio internacional»), "dona", "mapa" e "ied" (medias donas).
+«Comercio internacional»), "dona", "mapa", "ied" (medias donas) y "tabla".
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import (XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE, XL_TICK_LABEL_POSITION,
                              XL_TICK_MARK)
 from pptx.enum.dml import MSO_LINE
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
 from pptx.util import Pt
@@ -236,7 +237,42 @@ def _leyenda(series, w) -> tuple[list, float]:
     return sal, (fila + 1) * 12
 
 
+def _alto_leyenda(series, w: float, nativa: bool) -> float:
+    """PowerPoint no acomoda la leyenda como aquí: si no cabe en un renglón, puede usar uno por serie."""
+    alto = _leyenda(series, w * (0.85 if nativa else 1))[1]
+    return 13 * len(series) + 4 if nativa and alto > 14 else alto
+
+
+def _leyenda_corta(g: dict, w: float, h: float, nativa: bool = False) -> dict:
+    """Si la leyenda ocuparía casi un tercio del panel, deja solo el código SCIAN de cada serie."""
+    if all(s.get("corto") for s in g["series"]) and _alto_leyenda(g["series"], w, nativa) > h * 0.3:
+        return g | {"series": [s | {"nombre": s["corto"]} for s in g["series"]]}
+    return g
+
+
+def _final(g: dict, v: float) -> str:
+    return f"{v:,.{g.get('dec_final', 0)}f}"
+
+
+def _separa(fines: list[list], abajo: float) -> None:
+    """Separa las etiquetas finales encimadas; el primer dato de cada una es su altura."""
+    fines.sort()
+    for a, b in zip(fines[:-1], fines[1:]):
+        b[0] = max(b[0], a[0] + 11)
+    if fines and fines[-1][0] > abajo:  # al separarlas se salieron por abajo: se recorren hacia arriba
+        fines[-1][0] = abajo
+        for a, b in zip(fines[-2::-1], fines[::-1]):
+            a[0] = min(a[0], b[0] - 11)
+
+
+def _aire_final(g: dict) -> float:
+    """Espacio a la derecha para las etiquetas finales."""
+    ultimos = [next((v for v in reversed(s["valores"]) if v is not None), None) for s in g["series"] if not s["barra"]]
+    return max([18, *(_ancho(_final(g, v), True, False, 10) for v in ultimos if v is not None)]) + 8 if g["final"] else 6
+
+
 def _xy_trazos(L, x, y, w, h, g):
+    g = _leyenda_corta(g, w, h)
     ley, hl = _leyenda(g["series"], w)
     for xi, f, s, t in ley:
         cy = y + h - hl + 12 * f + 6
@@ -250,7 +286,7 @@ def _xy_trazos(L, x, y, w, h, g):
     v0, v1, paso = _escala_xy(g)
     dec = _decimales(paso)
     wl = max(_ancho(f"{v:,.{dec}f}", False, False, TAM) for v in (v0, v1)) + 9
-    xa, xb, yb, n = x + wl, x + w - (24 if g["final"] else 6), y + h - 15, len(g["x"])
+    xa, xb, yb, n = x + wl, x + w - _aire_final(g), y + h - 15, len(g["x"])
     esp = (xb - xa) / n
     px = lambda i: xa + esp * (i + 0.5)  # noqa: E731
     py = lambda v: yb - (yb - y) * (v - v0) / (v1 - v0)  # noqa: E731
@@ -291,11 +327,9 @@ def _xy_trazos(L, x, y, w, h, g):
                 an = _ancho(t, False, False, TAM) + 6
                 L.rect(px(i) - an / 2, cy - 6, an, 12, FONDO_ROTULO)
                 _texto1(L, px(i) - an / 2, cy, an, t, TAM, alinear="centro")
-    fines.sort()
-    for a, b in zip(fines[:-1], fines[1:]):  # etiquetas finales encimadas: se separan
-        b[0] = max(b[0], a[0] + 11)
+    _separa(fines, yb - 5)
     for yy, xx, v, c in fines:
-        _texto1(L, xx + 5, yy, 20, f"{v:.0f}", 10, c, negrita=True)
+        _texto1(L, xx + 5, yy, 20, _final(g, v), 10, c, negrita=True)
     _linea(L, xa, y, xa, yb), _linea(L, xa, yb, xb, yb)
     for i in range(round((v1 - v0) / paso) + 1):
         v = v0 + i * paso
@@ -306,13 +340,41 @@ def _xy_trazos(L, x, y, w, h, g):
         _texto1(L, px(i) - 20, yb + 9, 40, g["x"][i], TAM, alinear="centro")
 
 
+def _acomoda_balanza(g: dict, h: float) -> dict:
+    """En un panel bajo (3 o 4 gráficas por lámina) los rótulos que no chocaban a tamaño completo se enciman: en esos
+    años se prueba otra posición de los tres valores hasta que queden separados."""
+    if h > 190:
+        return g
+    e, m = g["exportaciones"], g["importaciones"]
+    amplitud = (max(e) + max(m)) or 1
+    aire = amplitud * 0.2
+    g = g | {"cabe": {f: list(v) for f, v in g["cabe"].items()}, "lado": list(g["lado"]), "claro": list(g["claro"]),
+             "limites": (-max(m) - aire, max(e) + aire)}
+    px = (h - 38) / (amplitud + 2 * aire)  # puntos por unidad
+    for i, s in enumerate(g["saldo"]):
+        def separacion(op):
+            ce, cm, lado = op
+            y = sorted([e[i] * px + (-9 if ce else 8), -m[i] * px + (9 if cm else -8), s * px + lado * 10])
+            dentro = (not ce or e[i] * px > 14) and (not cm or m[i] * px > 14)
+            return min(y[1] - y[0], y[2] - y[1], 11) - (0 if dentro else 6)
+        actual = (g["cabe"]["exportaciones"][i], g["cabe"]["importaciones"][i], g["lado"][i])
+        opciones = [actual] + [(a, b, l) for a in (True, False) for b in (True, False) for l in (1, -1)]
+        ce, cm, lado = max(opciones, key=separacion)  # si empatan, gana la posición original
+        g["cabe"]["exportaciones"][i], g["cabe"]["importaciones"][i], g["lado"][i] = ce, cm, lado
+        g["claro"][i] = bool(4 < s * px + lado * 10 < e[i] * px - 2)
+    return g
+
+
 def _limites_balanza(g) -> tuple[float, float]:
+    if "limites" in g:
+        return g["limites"]
     amplitud = (max(g["exportaciones"]) + max(g["importaciones"])) or 1
     return -max(g["importaciones"]) - amplitud * 0.08, max(g["exportaciones"]) + amplitud * 0.08
 
 
 def _balanza_trazos(L, x, y, w, h, g):
     """Mismo dibujo que fig_internacional() de v_prueba.py."""
+    g = _acomoda_balanza(g, h)
     col, n = g["colores"], len(g["x"])
     v0, v1 = _limites_balanza(g)
     yb, esp = y + h - 38, w / n
@@ -322,7 +384,7 @@ def _balanza_trazos(L, x, y, w, h, g):
         for i, (v, t, cabe) in enumerate(zip(g[f], g["textos"][f], g["cabe"][f])):
             if v:
                 L.rect(px(i) - esp * 0.31, py(max(signo * v, 0)), esp * 0.62, abs(py(v) - py(0)), col[f])
-            _texto1(L, px(i) - esp / 2, py(signo * v) + signo * (9 if cabe else -8), esp, t, 10, tinta if cabe else TEXTO, "centro")
+            _texto1(L, px(i) - esp / 2, py(signo * v) + signo * (9 if cabe else -8), esp, t, 8 if "limites" in g else 10, tinta if cabe else TEXTO, "centro")
     _linea(L, x, py(0), x + w, py(0))
     for i in range(n + 1):
         _linea(L, x + esp * i, py(0) - 3, x + esp * i, py(0) + 3)
@@ -330,7 +392,7 @@ def _balanza_trazos(L, x, y, w, h, g):
         L.trazo([[(px(i), py(v)) for i, v in enumerate(g["saldo"])]], linea=col["saldo"], grosor=1.6, cerrado=False)
     for i, (v, t, lado, claro) in enumerate(zip(g["saldo"], g["textos"]["saldo"], g["lado"], g["claro"])):
         L.circulo(px(i), py(v), 3, col["saldo"])
-        _texto1(L, px(i) - esp / 2, py(v) - lado * 10, esp, t, 10, "#FFFFFF" if claro else TEXTO, "centro")
+        _texto1(L, px(i) - esp / 2, py(v) - lado * 10, esp, t, 8 if "limites" in g else 10, "#FFFFFF" if claro else TEXTO, "centro")
     for i, a in enumerate(g["x"]):
         _texto1(L, px(i) - esp / 2, yb + 9, esp, a, 10, alinear="centro")
     nombres = [("exportaciones", "Exportaciones"), ("importaciones", "Importaciones"), ("saldo", "Saldo comercial")]
@@ -429,7 +491,36 @@ def _rotulo_arriba(dlbls, i: int, fondo) -> None:
     dlbls.insert(len(dlbls.findall(qn("c:dLbl"))), d)
 
 
+def _area_fija(ch, x: float, y: float, w: float, h: float) -> None:
+    """Coloca el área de trazado (sin ejes ni leyenda); las medidas son fracciones del tamaño de la gráfica."""
+    ns = 'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"'
+    area = ch._chartSpace.find(qn("c:chart")).find(qn("c:plotArea"))
+    for el in area.findall(qn("c:layout")):
+        area.remove(el)
+    area.insert(0, parse_xml(
+        f'<c:layout {ns}><c:manualLayout><c:layoutTarget val="inner"/><c:xMode val="edge"/><c:yMode val="edge"/>'
+        f'<c:x val="{x:.4f}"/><c:y val="{y:.4f}"/><c:w val="{w:.4f}"/><c:h val="{h:.4f}"/></c:manualLayout></c:layout>'))
+
+
+def _finales_pptx(ch, w: float, h: float, g: dict, finales: list[tuple]) -> None:
+    """Fija el área de trazado para saber dónde cae cada etiqueta final y separa las que se enciman.
+    finales: [(valor, elemento c:dLbl)]"""
+    v0, v1, paso = _escala_xy(g)
+    izq = max(_ancho(f"{v:,.{_decimales(paso)}f}", False, False, TAM) for v in (v0, v1)) + (24 if g["titulo_eje"] else 10)
+    arriba, alto = 8, h - _alto_leyenda(g["series"], w, True) - 32
+    _area_fija(ch, izq / w, arriba / h, (w - izq - _aire_final(g)) / w, alto / h)
+    fines = [[arriba + alto * (v1 - v) / (v1 - v0), i] for i, (v, _) in enumerate(finales)]
+    antes = {i: yy for yy, i in fines}
+    _separa(fines, arriba + alto - 5)
+    for yy, i in fines:
+        if abs(yy - antes[i]) > 0.5:
+            finales[i][1].find(qn("c:idx")).addnext(parse_xml(
+                '<c:layout xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:manualLayout>'
+                f'<c:x val="0"/><c:y val="{(yy - antes[i]) / h:.4f}"/></c:manualLayout></c:layout>'))
+
+
 def _xy_pptx(L, x, y, w, h, g):
+    g, finales = _leyenda_corta(g, w, h, True), []
     # Primero las barras: las líneas se pasan después a su propio grupo dentro de la misma gráfica
     series = [s for s in g["series"] if s["barra"]] + [s for s in g["series"] if not s["barra"]]
     n_b = sum(s["barra"] for s in series)
@@ -502,9 +593,12 @@ def _xy_pptx(L, x, y, w, h, g):
             et = serie.points[ult[-1]].data_label
             et.position = XL_LABEL_POSITION.RIGHT
             r = et.text_frame.paragraphs[0].add_run()
-            r.text = f"{s['valores'][ult[-1]]:.0f}"
+            r.text = _final(g, s["valores"][ult[-1]])
             _letra(r.font, 10)
             r.font.bold, r.font.color.rgb = True, color
+            finales.append((s["valores"][ult[-1]], et._dLbl))
+    if finales:
+        _finales_pptx(ch, w, h, g, finales)
     return ch
 
 
@@ -524,6 +618,7 @@ def _rotulo_punto(dlbls, i: int, pos: str, color: str) -> None:
 
 
 def _balanza_pptx(L, x, y, w, h, g):
+    g = _acomoda_balanza(g, h)
     serie = lambda f, nombre, signo, barra: {  # noqa: E731
         "nombre": nombre, "valores": [signo * v for v in g[f]], "barra": barra, "textos": g["textos"][f],
         "color": g["colores"][f], "ancho": None if barra else 2.5, "guiones": False, "marcas": not barra}
@@ -533,6 +628,8 @@ def _balanza_pptx(L, x, y, w, h, g):
                    serie("saldo", "Saldo comercial", 1, False)]})
     ch.value_axis.minimum_scale, ch.value_axis.maximum_scale = _limites_balanza(g)
     ch.value_axis.visible = False
+    if "limites" in g:
+        _area_fija(ch, 0.01, 0, 0.98, (h - 38) / h)  # misma altura con la que se acomodaron los rótulos
     ch.category_axis.major_tick_mark = XL_TICK_MARK.CROSS
     ch.plots[0].gap_width = 60
     decimales = "0" + ("." + "0" * g["dec"] if g["dec"] else "")
@@ -540,7 +637,7 @@ def _balanza_pptx(L, x, y, w, h, g):
     for f, s in zip(("exportaciones", "importaciones", "saldo"), nativas):
         et = s.data_labels
         et.number_format = f"#,##{decimales}" + (f";#,##{decimales}" if f != "saldo" else "")
-        _letra(et.font, 10)
+        _letra(et.font, 8 if "limites" in g else 10)
         for el in et._element.findall(qn("c:dLbl")) + et._element.findall(qn("c:spPr")):
             et._element.remove(el)
         if f == "saldo":
@@ -669,6 +766,60 @@ def _ied(L, x, y, w, h, g):
         _texto1(L, cx - 90, cy + 20 * k, 180, v["monto"], 15.5 * k, alinear="centro", negrita=True)
 
 
+def _dos_renglones(texto: str, ancho: float, tam: float, negrita: bool) -> list[str]:
+    """Parte el texto en uno o dos renglones; lo que no quepa en el segundo se recorta."""
+    if _ancho(texto, negrita, False, tam) <= ancho:
+        return [texto]
+    palabras, n = texto.split(" "), 1
+    while n < len(palabras) and _ancho(" ".join(palabras[:n + 1]), negrita, False, tam) <= ancho:
+        n += 1
+    return [" ".join(palabras[:n]), _recorta(" ".join(palabras[n:]), ancho, tam)] if n < len(palabras) else [_recorta(texto, ancho, tam)]
+
+
+def _tabla(L, x, y, w, h, g):
+    """Primera columna de texto y las demás de cifras; con "total", el último renglón va resaltado."""
+    filas, n_c = g["filas"], len(g["columnas"])
+    alto = min(32, h / (len(filas) + 1))
+    tam = max(6, min(11, alto * 0.48))
+    wc = min(120, max(_ancho(f[j], True, False, tam) for f in [g["columnas"], *filas] for j in range(1, n_c)) + 18)
+    anchos = [w - wc * (n_c - 1)] + [wc] * (n_c - 1)
+    todas = [g["columnas"], *filas]
+    es_total = lambda i: g.get("total") and i == len(filas)  # noqa: E731
+    nombre = lambda i, v: (_dos_renglones(v, anchos[0] - 18, tam, i == 0 or bool(es_total(i)))  # noqa: E731
+                           if alto >= tam * 2.4 else [_recorta(v, anchos[0] - 18, tam)])
+    fondo = lambda i: COLORES["titulo"] if i == 0 else "#EBDDCB" if es_total(i) else "#FFFFFF" if i % 2 else COLORES["panel"]  # noqa: E731
+    if isinstance(L, LienzoPptx):
+        t = L.s.add_table(len(todas), n_c, Pt(x), Pt(y), Pt(w), Pt(alto * len(todas))).table
+        for j, a in enumerate(anchos):
+            t.columns[j].width = Pt(a)
+        for i, fila in enumerate(todas):
+            t.rows[i].height = Pt(alto)
+            for j, v in enumerate(fila):
+                c = t.cell(i, j)
+                c.fill.solid()
+                c.fill.fore_color.rgb = _rgb(fondo(i))
+                c.margin_top = c.margin_bottom = Pt(1)
+                c.margin_left = c.margin_right = Pt(5)
+                c.vertical_anchor = MSO_ANCHOR.MIDDLE
+                p = c.text_frame.paragraphs[0]
+                p.alignment = PP_ALIGN.RIGHT if j else PP_ALIGN.LEFT
+                r = p.add_run()
+                r.text = v if j else " ".join(nombre(i, v))
+                _letra(r.font, round(tam, 1))
+                r.font.bold = i == 0 or bool(es_total(i))
+                r.font.color.rgb = _rgb("#FFFFFF" if i == 0 else TEXTO)
+        return
+    for i, fila in enumerate(todas):
+        yy, xx = y + alto * i, x
+        L.rect(x, yy, w, alto, fondo(i))
+        for j, v in enumerate(fila):
+            renglones = [v] if j else nombre(i, v)
+            for k, t in enumerate(renglones):
+                _texto1(L, xx + 6, yy + alto / 2 + (k - (len(renglones) - 1) / 2) * tam * 1.15, anchos[j] - 12, t, tam,
+                        "#FFFFFF" if i == 0 else TEXTO, "der" if j else "izq", i == 0 or bool(es_total(i)))
+            xx += anchos[j]
+
+
 def _grafica(L, x, y, w, h, g, estados):
     nativo = isinstance(L, LienzoPptx)
     if g["tipo"] == "barras":
@@ -683,39 +834,45 @@ def _grafica(L, x, y, w, h, g, estados):
         _mapa(L, x, y, w, h, g, estados)
     elif g["tipo"] == "ied":
         _ied(L, x, y, w, h, g)
+    elif g["tipo"] == "tabla":
+        _tabla(L, x, y, w, h, g)
 
 
 # --------------------------------------------------------------------------------------
 # Láminas
 # --------------------------------------------------------------------------------------
-def agrupar(items: list[dict], por_lamina: int) -> list[list[dict]]:
-    """Reparte las gráficas en láminas sin mezclar actividades."""
-    hojas: list[list[dict]] = []
-    for it in items:
-        if hojas and len(hojas[-1]) < por_lamina and hojas[-1][0]["codigo"] == it["codigo"]:
-            hojas[-1].append(it)
-        else:
-            hojas.append([it])
-    return hojas
+MAX_GRAFICAS = 4
+NECESITAN_ALTO = {"mapa", "dona", "ied"}  # no se leen en un cuarto de lámina
 
 
-def laminas_graficas(L, items: list[dict], por_lamina: int, estados: dict | None) -> None:
-    """items: [{"codigo", "nombre", "titulo", "fuente", "spec"}]."""
-    for hoja in agrupar(items, por_lamina):
+def cupo(graficas: list[dict]) -> int:
+    """Cuántas gráficas admite una lámina que lleva `graficas`."""
+    return 2 if any(g["spec"]["tipo"] in NECESITAN_ALTO for g in graficas) else MAX_GRAFICAS
+
+
+def laminas_graficas(L, laminas: list[dict], estados: dict | None) -> None:
+    """laminas: [{"titulo", "graficas": [{"titulo", "fuente", "spec"}]}], con 1 a 4 gráficas cada una.
+
+    Una ocupa toda la lámina, dos van lado a lado, y con tres o cuatro hay dos renglones."""
+    for lam in laminas:
+        graficas = lam["graficas"]
+        if not graficas:
+            continue
         L.hoja()
-        a = hoja[0]
-        fuentes = list(dict.fromkeys(i["fuente"] for i in hoja))
-        fuentes = [f for f in fuentes if not any(f != o and f in o for o in fuentes)]
-        y0, fin = _marco(L, {"titulo": a["nombre"], "codigo": a["codigo"],
-                             "notas": "Fuente: " + html.escape(" ".join(fuentes))})
-        w = (ANCHO - 2 * MARGEN - 18 * (len(hoja) - 1)) / len(hoja)
-        # Los títulos pueden ocupar uno o dos renglones: los paneles empiezan a la misma altura
-        ys = [_seccion(L, MARGEN + (w + 18) * i, y0, w, html.escape(it["titulo"])) for i, it in enumerate(hoja)]
-        y = max(ys)
-        for i, it in enumerate(hoja):
-            x = MARGEN + (w + 18) * i
-            L.rect(x, y, w, fin - y, COLORES["panel"])
-            _grafica(L, x + 10, y + 8, w - 20, fin - y - 14, it["spec"], estados)
+        # Las gráficas de una lámina suelen compartir fuente y notas: cada frase se escribe una sola vez
+        fuentes = list(dict.fromkeys(f for g in graficas for f in re.split(r"(?<=\.)\s+(?=[A-ZÁÉÍÓÚ*])", g["fuente"])))
+        y0, fin = _marco(L, {"titulo": lam["titulo"], "notas": "Fuente: " + html.escape(" ".join(fuentes))})
+        renglones = [graficas[i:i + 2] for i in range(0, len(graficas), 2)]
+        alto = (fin - y0 - 10 * (len(renglones) - 1)) / len(renglones)
+        for k, renglon in enumerate(renglones):
+            yr = y0 + (alto + 10) * k
+            w = (ANCHO - 2 * MARGEN - 18 * (len(renglon) - 1)) / len(renglon)
+            # Los títulos pueden ocupar uno o dos renglones: los paneles empiezan a la misma altura
+            y = max(_seccion(L, MARGEN + (w + 18) * i, yr, w, html.escape(g["titulo"])) for i, g in enumerate(renglon))
+            for i, g in enumerate(renglon):
+                x = MARGEN + (w + 18) * i
+                L.rect(x, y, w, yr + alto - y, COLORES["panel"])
+                _grafica(L, x + 10, y + 8, w - 20, yr + alto - y - 14, g["spec"], estados)
 
 
 class LienzoSvg(LienzoPdf):
@@ -768,24 +925,24 @@ class LienzoSvg(LienzoPdf):
             for i, h in enumerate(self.hojas, 1))
 
 
-def html_graficas(items: list[dict], por_lamina: int, estados: dict | None) -> str:
+def html_graficas(laminas: list[dict], estados: dict | None) -> str:
     L = LienzoSvg()
-    laminas_graficas(L, items, por_lamina, estados)
+    laminas_graficas(L, laminas, estados)
     return L.html()
 
 
-def _generar(lienzo, titulo, resumen, items, por_lamina, estados) -> bytes:
+def _generar(lienzo, titulo, resumenes, laminas, estados) -> bytes:
     L = lienzo(titulo)
-    if resumen:
+    for resumen in resumenes:
         lamina_1(L, resumen)
-    laminas_graficas(L, items, por_lamina, estados)
+    laminas_graficas(L, laminas, estados)
     return L.bytes()
 
 
-def presentacion_pptx(titulo: str, resumen: dict | None, items: list[dict], por_lamina: int, estados: dict | None) -> bytes:
-    """resumen: datos de la lámina resumen de la actividad elegida, o None para descargar solo las gráficas."""
-    return _generar(LienzoPptx, titulo, resumen, items, por_lamina, estados)
+def presentacion_pptx(titulo: str, resumenes: list[dict], laminas: list[dict], estados: dict | None) -> bytes:
+    """resumenes: datos de las láminas de resumen, una por actividad; siempre van al principio."""
+    return _generar(LienzoPptx, titulo, resumenes, laminas, estados)
 
 
-def presentacion_pdf(titulo: str, resumen: dict | None, items: list[dict], por_lamina: int, estados: dict | None) -> bytes:
-    return _generar(LienzoPdf, titulo, resumen, items, por_lamina, estados)
+def presentacion_pdf(titulo: str, resumenes: list[dict], laminas: list[dict], estados: dict | None) -> bytes:
+    return _generar(LienzoPdf, titulo, resumenes, laminas, estados)
