@@ -753,15 +753,19 @@ def _mapa(L, x, y, w, h, g, estados):
 
 
 def _ied(L, x, y, w, h, g):
-    """Medias donas: una al lado de otra a lámina completa; una debajo de otra, con el nombre a la izquierda, en media."""
+    """Medias donas en cuadrícula, con el nombre arriba; hasta tres en media lámina van en lista, con el nombre a la izquierda."""
     n = len(g["niveles"])
-    ancho = w > 600 or n == 1
+    ancho = w > 600 or n == 1 or n > 3
+    radio = lambda c: min(112, w / c * 0.42, h / math.ceil(n / c) - 86)  # noqa: E731
+    col = max(range(1, n + 1), key=lambda c: (radio(c), c))  # columnas que dejan las donas más grandes
+    fil = math.ceil(n / col)
     for i, v in enumerate(g["niveles"]):
         nombre = [par(html.escape(f"{v['codigo']} {v['nombre']}"), True)]
         if ancho:
-            wc = w / n
-            xc, wt, r1 = x + wc * i + 10, wc - 20, min(112, wc * 0.42)
-            cx, cy = xc + wt / 2, y + h / 2 + r1 / 2 - 6
+            wc, hc = w / col, h / fil
+            resto = col - n % col if n % col and i >= n - n % col else 0  # el último renglón incompleto va centrado
+            xc, wt, r1 = x + wc * (i % col + resto / 2) + 10, wc - 20, radio(col)
+            cx, cy = xc + wt / 2, y + hc * (i // col) + hc / 2 + r1 / 2 + (14 if fil > 1 else -6)
             tam = ajustar(nombre, wt, 42, 12, 8)
             L.texto(xc, cy - r1 - 14 - alto_texto(nombre, wt, tam), wt, nombre, tam, alinear="centro")
         else:
