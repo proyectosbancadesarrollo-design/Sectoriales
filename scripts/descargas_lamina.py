@@ -380,7 +380,7 @@ def dibujar_svg(L, svg: str, x0: float, y0: float, ancho: float) -> None:
 def _marco(L, lam: dict) -> tuple[float, float]:
     """Título y notas; devuelve el espacio vertical (inicio, fin) que queda para el cuerpo."""
     w = ANCHO - 2 * MARGEN
-    t = [par(html.escape(f"{lam['titulo']} – {lam['codigo']} –"), True)]
+    t = [par(html.escape(f"{lam['titulo']} – {lam['codigo']} –" if lam.get("codigo") else lam["titulo"]), True)]
     tam = ajustar(t, w, 27, 20, 14)
     L.texto(MARGEN, 18, w, t, tam, COLORES["titulo"], nombre="Título")
     y = 18 + alto_texto(t, w, tam) + 4
@@ -407,6 +407,7 @@ def _composicion(L, x, y, w, fin, lam: dict) -> None:
     """Columna izquierda: un recuadro por nivel SCIAN y la lista de subramas; la letra baja hasta que todo quepa."""
     cajas = []
     for i, b in enumerate(lam["bloques"]):
+        i = b.get("escalon", i)  # varios códigos del mismo nivel comparten sangría y color
         t = [par(f"{html.escape(b['codigo'])} / {html.escape(b['nombre'])} /", True)]
         for ind in b["indicadores"]:
             t += [par(ind["titulo"], nivel=1)] + [par(s, nivel=2) for s in ind["detalle"]]
@@ -417,7 +418,7 @@ def _composicion(L, x, y, w, fin, lam: dict) -> None:
     if c:
         runs = [(f"{c['intro']} ", False, False, False)]
         for i, (k, n) in enumerate(c["hijos"]):
-            e = k == c["elegido"]
+            e = k in c["elegidos"]
             runs += [(f"{n} ({k})", e, False, e), (", " if i < len(c["hijos"]) - 1 else ".", False, False, False)]
         cajas.append((26, [{"runs": runs, "nivel": 0, "antes": 0}], {"linea": COLORES["acento"]}))
     pad, tam = 7, 10.2
