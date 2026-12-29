@@ -4,7 +4,7 @@ Láminas armadas en la pestaña «Diseñador de presentación» de sectoriales_v
 leer_figura() pasa una figura de Plotly de la ficha a un diccionario ligero, y laminas_graficas() lo dibuja en
 cualquiera de los lienzos de descargas_lamina.py. En PowerPoint las barras, líneas y donas son gráficas nativas
 (se pueden editar); en el PDF y en la vista previa se dibujan con trazos.
-Tipos: "barras" (una serie), "xy" (barras apiladas y/o líneas), "balanza" (exportaciones, importaciones y saldo de
+Tipos: "barras" (una serie), "xy" (barras apiladas —o una junto a otra, con "agrupadas"— y/o líneas), "balanza" (exportaciones, importaciones y saldo de
 «Comercio internacional»), "dona", "mapa", "ied" (medias donas) y "tabla".
 """
 
@@ -115,6 +115,9 @@ def _escala_xy(g: dict) -> tuple[float, float, float]:
     barras = [s["valores"] for s in g["series"] if s["barra"]]
     for i in range(len(g["x"]) if barras else 0):
         col = [b[i] or 0 for b in barras]
+        if g.get("agrupadas"):
+            vals += [0, *col]
+            continue
         vals += [sum(v for v in col if v > 0), sum(v for v in col if v < 0)]
     if g["referencia"] is not None:
         vals.append(g["referencia"])
@@ -124,6 +127,16 @@ def _escala_xy(g: dict) -> tuple[float, float, float]:
         aire = (max(vals) - min(vals)) * 0.07
         vals += [max(vals) + aire * (max(vals) > 0), min(vals) - aire * (min(vals) < 0)]
     return escala(min(vals), max(vals)) if vals else (0, 1, 1)
+
+
+def _rotulos_agrupadas(g: dict, w: float) -> tuple[dict, float]:
+    """(gráfica, letra de los rótulos) para barras agrupadas: baja la letra y, si aun así se encimarían, quita los rótulos."""
+    if not g.get("agrupadas"):
+        return g, TAM
+    ancho = w / len(g["x"]) * 0.8 / len(g["series"])
+    largo = max(_ancho(t, False, False, 1) for s in g["series"] for t in s["textos"])
+    tam = min(TAM, ancho * 1.05 / largo)
+    return (g, tam) if tam >= 6 else (g | {"series": [s | {"textos": None} for s in g["series"]]}, TAM)
 
 
 def _salto(g: dict, w: float) -> int:
@@ -272,7 +285,7 @@ def _aire_final(g: dict) -> float:
 
 
 def _xy_trazos(L, x, y, w, h, g):
-    g = _leyenda_corta(g, w, h)
+    g, tam = _rotulos_agrupadas(_leyenda_corta(g, w, h), w - 60)
     ley, hl = _leyenda(g["series"], w)
     for xi, f, s, t in ley:
         cy = y + h - hl + 12 * f + 6
@@ -291,9 +304,15 @@ def _xy_trazos(L, x, y, w, h, g):
     px = lambda i: xa + esp * (i + 0.5)  # noqa: E731
     py = lambda v: yb - (yb - y) * (v - v0) / (v1 - v0)  # noqa: E731
     acum = [[0.0, 0.0] for _ in range(n)]
-    for s in (s for s in g["series"] if s["barra"]):
+    for j, s in enumerate(s for s in g["series"] if s["barra"]):
         for i, v in enumerate(s["valores"]):
-            if v:
+            if v is not None and g.get("agrupadas"):
+                a = esp * 0.8 / len(g["series"])
+                xi = px(i) - esp * 0.4 + a * j
+                L.rect(xi, py(max(v, 0)), a * 0.94, abs(py(0) - py(v)), s["color"])
+                if s.get("textos"):
+                    _texto1(L, xi - 15, py(v) + (7 if v < 0 else -7), a * 0.94 + 30, s["textos"][i], tam, alinear="centro")
+            elif v:
                 k = int(v < 0)
                 a, b = acum[i][k], acum[i][k] + v
                 acum[i][k] = b
@@ -520,7 +539,8 @@ def _finales_pptx(ch, w: float, h: float, g: dict, finales: list[tuple]) -> None
 
 
 def _xy_pptx(L, x, y, w, h, g):
-    g, finales = _leyenda_corta(g, w, h, True), []
+    g, tam = _rotulos_agrupadas(_leyenda_corta(g, w, h, True), w - 60)
+    finales = []
     # Primero las barras: las líneas se pasan después a su propio grupo dentro de la misma gráfica
     series = [s for s in g["series"] if s["barra"]] + [s for s in g["series"] if not s["barra"]]
     n_b = sum(s["barra"] for s in series)
@@ -529,7 +549,7 @@ def _xy_pptx(L, x, y, w, h, g):
     for s in series:
         datos.add_series(s["nombre"], s["valores"])
     # Con rótulos (balanza) las barras no van apiladas: tienen signo contrario y así el valor puede ir afuera
-    rotulos = any(s.get("textos") for s in series)
+    rotulos = g.get("agrupadas") or any(s.get("textos") for s in series)
     ch = L.s.add_chart((XL_CHART_TYPE.COLUMN_CLUSTERED if rotulos else XL_CHART_TYPE.COLUMN_STACKED) if n_b else XL_CHART_TYPE.LINE_MARKERS,
                        Pt(x), Pt(y), Pt(w), Pt(h), datos).chart
     _letra(ch.font, TAM)
@@ -538,7 +558,7 @@ def _xy_pptx(L, x, y, w, h, g):
     _letra(ch.legend.font, 8.5)
     _ejes_pptx(ch, *_escala_xy(g), g["titulo_eje"], _salto(g, w - 50))
     if n_b:
-        ch.plots[0].gap_width, ch.plots[0].overlap = 40, 100
+        ch.plots[0].gap_width, ch.plots[0].overlap = (max(10, round(25 * n_b)), 0) if g.get("agrupadas") else (40, 100)
         ch.plots[0].vary_by_categories = False  # con una sola serie, la leyenda listaría las categorías
         barra = ch.plots[0]._element
         if n_b < len(series):
@@ -560,8 +580,8 @@ def _xy_pptx(L, x, y, w, h, g):
             et = serie.data_labels if hasattr(serie, "data_labels") else None
             et.show_value, et.number_format_is_linked = True, False
             dec = "0.0" if any("." in t for t in s["textos"]) else "0"
-            et.number_format = f"#,##{dec};#,##{dec}" if s["barra"] else f"#,##{dec}"  # importaciones sin signo
-            _letra(et.font, TAM)
+            et.number_format = f"#,##{dec};#,##{dec}" if s["barra"] and not g.get("agrupadas") else f"#,##{dec}"  # importaciones sin signo
+            _letra(et.font, tam)
             if s["barra"]:
                 et.position = XL_LABEL_POSITION.OUTSIDE_END
             else:

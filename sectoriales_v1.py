@@ -3173,15 +3173,14 @@ def series_comparables(indicador: str, codigos: list[str], anual: bool) -> tuple
     return series, usadas, avisos
 
 
-def valor_corte(indicador: str, codigo: str, anio: int | None) -> tuple[float, int]:
-    """(valor, celdas confidenciales). NaN si no se publica. `codigo` = "TOTAL" para el total nacional."""
+def valor_corte(indicador: str, codigo: str, anios: list[int] | None) -> tuple[float, int]:
+    """(valor, celdas confidenciales). NaN si no se publica. `codigo` = "TOTAL" para el total nacional. `anios`: solo en
+    la IED, los años que se suman (el último, hasta el trimestre publicado)."""
     if indicador == "Inversión Extranjera Directa":
         d, _ = datos_ied()
-        f = d[(d["codigo"] == (TOTAL_IED if codigo == "TOTAL" else codigo)) & (d["anio"] == anio)]
-        if f.empty:
-            return np.nan, 0
-        u = f.sort_values("trimestre").iloc[-1]
-        return float(u["valor_acum_mdd"]), int(u["n_confidencial"])
+        f = d[(d["codigo"] == (TOTAL_IED if codigo == "TOTAL" else codigo)) & d["anio"].isin(anios)]
+        u = f.sort_values("trimestre").groupby("anio").tail(1)
+        return float(u["valor_acum_mdd"].sum()) if len(u) == len(anios) else np.nan, int(u["n_confidencial"].sum())
     if "DENUE" in indicador:
         r = ubicar(RUTA_DENUE)
         d = cargar_denue(str(r), r.stat().st_mtime)
@@ -3220,20 +3219,64 @@ def ficha_comparativa(clave: str, titulo: str, fuente: str, spec: dict, nombre: 
     return {"codigo": "", "clave": clave, "nombre": nombre, "titulo": titulo, "fuente": fuente, "spec": spec}
 
 
+def ficha_ied_anual(codigos: list[str], colores: dict[str, str], anios: list[int], medida: str,
+                    rotulo) -> tuple[dict | None, list[str]]:
+    """IED de cada año, con una columna por actividad."""
+    indicador = "Inversión Extranjera Directa"
+    unidad, fuente = CORTES[indicador]
+    t, avisos, ocultos = {}, [], []
+    for c in codigos:
+        v = [valor_corte(indicador, c, [a]) for a in anios]
+        if all(pd.isna(x) for x, _ in v):
+            avisos.append(f"**{etq_codigo(c, 60)}**: sin dato publicado en este indicador")
+            continue
+        t[c] = [x for x, _ in v]
+        ocultos += [c] * any(n > 0 for _, n in v)
+    if not t:
+        return None, avisos
+    if medida == MEDIDAS[4]:
+        total = [valor_corte(indicador, "TOTAL", [a])[0] for a in anios]
+        t = {c: [cociente(x, y) * 100 for x, y in zip(v, total)] for c, v in t.items()}
+        div, eje, dec = 1, "% del total nacional", 1
+    else:
+        div, eje, dec = en_unidad(max(abs(x) for v in t.values() for x in v if pd.notna(x)), unidad)
+    series = [{"nombre": etq_codigo(c, 60), "corto": c, "valores": [None if pd.isna(x) else float(x / div) for x in v],
+               "textos": ["" if pd.isna(x) else fmt(x / div, dec) for x in v], "barra": True, "color": colores[c],
+               "ancho": 2.5, "guiones": False, "marcas": False} for c, v in t.items()]
+    spec = {"tipo": "xy", "agrupadas": True, "cero": True, "x": [rotulo(a, True) for a in anios], "referencia": None,
+            "titulo_eje": eje, "final": False, "series": series}
+    if ocultos:
+        fuente += f" Con cifras confidenciales: {', '.join(ocultos)}."
+    if rotulo(anios[-1], True).endswith("*"):
+        fuente += f" * {rotulo(anios[-1])}: acumulado, no comparable con años completos."
+    texto = "participación en el total nacional, " if medida == MEDIDAS[4] else ""
+    return ficha_comparativa(indicador, f"{indicador}: {texto}{anios[0]}–{rotulo(anios[-1])}", fuente, spec), avisos
+
+
 def elegir_corte(indicador: str, codigos: list[str], colores: dict[str, str]) -> tuple[dict | None, list[str]]:
     unidad, fuente = CORTES[indicador]
-    anio, periodo = None, {"DENUE": "edición más reciente", "Censos": "2023"}["DENUE" if "DENUE" in indicador else "Censos"] \
+    anios, periodo = None, {"DENUE": "edición más reciente", "Censos": "2023"}["DENUE" if "DENUE" in indicador else "Censos"] \
         if indicador != "Inversión Extranjera Directa" else ""
     if not periodo:
         d, _ = datos_ied()
         ultimo = d.groupby("anio")["trimestre"].max().to_dict()
-        rotulo = lambda a: str(a) if ultimo[a] == 4 else f"{a} (ene–{MESES_ES[ultimo[a] * 3]})"  # noqa: E731
-        anio = st.selectbox("Periodo", sorted(ultimo, reverse=True), format_func=rotulo, key="dis_ied_anio")
-        periodo = rotulo(anio)
+        rotulo = lambda a, corta=False: str(a) if ultimo[a] == 4 else f"{a}*" if corta else (  # noqa: E731
+            f"{a} (ene–{MESES_ES[ultimo[a] * 3]})")
+        todos = sorted(ultimo)
+        ini, fin = st.select_slider("Años", todos, value=(todos[0], todos[-1]), format_func=lambda a: rotulo(a, True),
+                                    key=f"dis_ied_rango_{todos[0]}_{todos[-1]}",
+                                    help="Junta los dos extremos para ver un solo año. * Año en curso: acumulado hasta "
+                                         f"{MESES_ES[ultimo[todos[-1]] * 3]}.")
+        anios = [a for a in todos if ini <= a <= fin]
+        por_anio = len(anios) > 1 and st.segmented_control(
+            "Mostrar", ["Cada año", "Suma"], default="Cada año", required=True, key="dis_ied_forma") == "Cada año"
+        periodo = rotulo(fin) if ini == fin else f"suma {ini}–{rotulo(fin)}"
     medida = st.selectbox("Medida", [MEDIDAS[0], MEDIDAS[4]], key="dis_medida_corte")
+    if anios and por_anio:
+        return ficha_ied_anual(codigos, colores, anios, medida, rotulo)
     valores, avisos, ocultos = {}, [], []
     for c in codigos:
-        v, n = valor_corte(indicador, c, anio)
+        v, n = valor_corte(indicador, c, anios)
         if pd.isna(v):
             avisos.append(f"**{etq_codigo(c, 60)}**: sin dato publicado en este indicador")
             continue
@@ -3242,7 +3285,7 @@ def elegir_corte(indicador: str, codigos: list[str], colores: dict[str, str]) ->
     if not valores:
         return None, avisos
     if medida == MEDIDAS[4]:
-        total = valor_corte(indicador, "TOTAL", anio)[0]
+        total = valor_corte(indicador, "TOTAL", anios)[0]
         valores = {c: cociente(v, total) * 100 for c, v in valores.items()}
         spec = spec_barras(valores, colores, "% del total nacional", 1, " %")
     else:
