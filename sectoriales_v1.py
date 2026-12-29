@@ -3253,6 +3253,34 @@ def ficha_ied_anual(codigos: list[str], colores: dict[str, str], anios: list[int
     return ficha_comparativa(indicador, f"{indicador}: {texto}{anios[0]}–{rotulo(anios[-1])}", fuente, spec), avisos
 
 
+FORMAS_IED = ["Media dona: proporción del nivel superior", "Columnas por año", "Barras: suma del periodo"]
+
+
+def ficha_ied_dona(codigos: list[str], ini: tuple[int, int], fin: tuple[int, int]) -> tuple[dict | None, list[str]]:
+    """Medias donas de la IED acumulada en el periodo, como en la ficha: con un código, él y sus niveles superiores; con
+    varios, cada uno frente a su nivel superior inmediato."""
+    d, acum = datos_ied()
+    publicados = set(d["codigo"])
+    avisos = [f"**{etq_codigo(c, 60)}**: la IED se publica hasta rama (4 dígitos)" if len(c) > 4 and "-" not in c else
+              f"**{etq_codigo(c, 60)}**: sin dato publicado en este indicador" for c in codigos if c not in publicados]
+    pares = niveles_ied(codigos[0], publicados) if len(codigos) == 1 else [
+        niveles_ied(c, publicados)[-1] for c in codigos if c in publicados]
+    if not pares:
+        return None, avisos
+    niveles = [nivel_ied_lamina(c, monto_periodo_ied(acum, c, ini, fin), monto_periodo_ied(acum, p, ini, fin),
+                                "de la IED total" if p == TOTAL_IED else f"del {nivel_de(p).lower()} {p}") for c, p in pares]
+    a, b = etiqueta_trim(*ini, True), etiqueta_trim(*fin, False)
+    rotulo = a if a == b else f"{ini[1]}T{a} – {b}" if ini[0] == fin[0] else f"{a} – {b}"
+    fuente = CORTES["Inversión Extranjera Directa"][1]
+    conf = d[(d["n_confidencial"] > 0) & d["anio"].between(ini[0], fin[0])
+             & (d["trimestre"] == d.groupby("anio")["trimestre"].transform("max"))]["codigo"]
+    ocultos = [c for c, _ in pares if c in set(conf)]
+    if ocultos:
+        fuente += f" Con cifras confidenciales: {', '.join(ocultos)}."
+    return ficha_comparativa("Inversión Extranjera Directa", f"IED, {rotulo}: proporción del nivel superior", fuente,
+                             {"tipo": "ied", "rotulo": rotulo, "niveles": niveles}), avisos
+
+
 def elegir_corte(indicador: str, codigos: list[str], colores: dict[str, str]) -> tuple[dict | None, list[str]]:
     unidad, fuente = CORTES[indicador]
     anios, periodo = None, {"DENUE": "edición más reciente", "Censos": "2023"}["DENUE" if "DENUE" in indicador else "Censos"] \
@@ -3268,8 +3296,12 @@ def elegir_corte(indicador: str, codigos: list[str], colores: dict[str, str]) ->
                                     help="Junta los dos extremos para ver un solo año. * Año en curso: acumulado hasta "
                                          f"{MESES_ES[ultimo[todos[-1]] * 3]}.")
         anios = [a for a in todos if ini <= a <= fin]
-        por_anio = len(anios) > 1 and st.segmented_control(
-            "Mostrar", ["Cada año", "Suma"], default="Cada año", required=True, key="dis_ied_forma") == "Cada año"
+        forma = st.selectbox("Gráfica", FORMAS_IED, key="dis_ied_forma",
+                             help="Media dona: IED acumulada en los años elegidos y qué parte es del nivel superior. Con un solo "
+                                  "código muestra también sus niveles superiores; con varios, una media dona por código.")
+        if forma == FORMAS_IED[0]:
+            return ficha_ied_dona(codigos, (ini, 1), (fin, ultimo[fin]))
+        por_anio = len(anios) > 1 and forma == FORMAS_IED[1]
         periodo = rotulo(fin) if ini == fin else f"suma {ini}–{rotulo(fin)}"
     medida = st.selectbox("Medida", [MEDIDAS[0], MEDIDAS[4]], key="dis_medida_corte")
     if anios and por_anio:
